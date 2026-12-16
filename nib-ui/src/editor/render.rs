@@ -145,7 +145,9 @@ impl Editor {
                         .map(|command| {
                             let name = command.label();
                             let key = command.shortcut();
-                            if key.is_empty() {
+                            if *command == commands::Command::SetTheme(self.settings.theme) {
+                                format!("{name} (current)")
+                            } else if key.is_empty() {
                                 name.to_owned()
                             } else if key == "F12" || key.starts_with("Ctrl+") {
                                 format!("{name}    {key}")
