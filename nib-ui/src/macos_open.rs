@@ -90,6 +90,12 @@ mod imp {
         queue_urls(unsafe { &*urls });
     }
 
+    extern "C" fn show_settings(_this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+        if let Some(proxy) = PROXY.get() {
+            let _ = proxy.send_event(Wake::ShowSettings);
+        }
+    }
+
     extern "C" fn should_terminate(
         _this: *mut AnyObject,
         _cmd: Sel,
@@ -172,6 +178,15 @@ mod imp {
                 sel!(applicationSupportsSecureRestorableState:),
                 supports_secure_restorable_state
                     as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
+            );
+            builder.add_method::<AnyObject, _>(
+                sel!(nibShowSettings:),
+                show_settings as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+            builder.add_method::<AnyObject, _>(
+                sel!(nibShowUpdateOptions:),
+                crate::macos_update::show_update_options
+                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
             );
         }
         let subclass = builder.register();
