@@ -8,6 +8,7 @@ mod markdown;
 mod palette;
 mod project;
 mod search_bar;
+mod terminal_panel;
 mod viewport;
 
 use viewport::{line_at_y, LineCache};
@@ -48,7 +49,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 const TOP_H: f32 = 51.0;
 const TAB_H: f32 = 37.0;
-const TERMINAL_H: f32 = 54.0;
+const TERMINAL_H: f32 = 110.0;
 const STATUS_H: f32 = 26.0;
 const UI_FONT: f32 = 13.0;
 const LINE_H: f32 = 22.0;
@@ -386,6 +387,7 @@ struct Editor {
     workspace: Option<Workspace>,
     sidebar_open: bool,
     terminal_open: bool,
+    terminal: terminal_panel::TerminalPanel,
     project_dir: Option<PathBuf>,
     branch: Option<String>,
     status_position: std::ops::Range<f32>,
@@ -481,6 +483,7 @@ impl Editor {
             workspace: None,
             sidebar_open: true,
             terminal_open: false,
+            terminal: terminal_panel::TerminalPanel::default(),
             project_dir: None,
             branch: None,
             status_position: 0.0..0.0,
@@ -676,7 +679,7 @@ impl Editor {
             - (STATUS_H + TEXT_PAD) * s
             - self.search_bar_height();
         if self.terminal_open && available >= (TERMINAL_H + self.minimum_editor_height()) * s {
-            TERMINAL_H * s
+            (self.terminal.height * s).min(available - self.minimum_editor_height() * s)
         } else {
             0.0
         }
@@ -1428,6 +1431,13 @@ impl Editor {
             self.window.request_redraw();
             return true;
         }
+        if self.click_terminal(pos) {
+            return true;
+        }
+        if self.in_code_view(pos) {
+            self.terminal.focused = false;
+            self.preedit.clear();
+        }
         if self.click_welcome(x, y) {
             return true;
         }
@@ -1435,16 +1445,6 @@ impl Editor {
             return false;
         }
         if y >= self.editor_bottom() {
-            if let Some((open, close)) = self.terminal_buttons() {
-                if open.contains(x, y) {
-                    self.launch_terminal();
-                    return true;
-                }
-                if close.contains(x, y) {
-                    self.toggle_terminal();
-                    return true;
-                }
-            }
             let status_top = self.renderer.height as f32 - STATUS_H * s;
             if y >= status_top {
                 if self.goto.is_none() && self.status_position.contains(&x) {
@@ -1527,6 +1527,10 @@ impl Editor {
             Err(arboard::Error::ContentNotAvailable) => return,
             Err(error) => return self.clipboard_error(error),
         };
+        if self.terminal_active() {
+            self.paste_terminal(&text);
+            return;
+        }
         if let Some(picker) = &mut self.quick_open {
             picker
                 .query
@@ -1579,6 +1583,7 @@ impl Editor {
     }
 
     fn reset_document_ui(&mut self) {
+        self.terminal.focused = false;
         self.update_syntax();
         self.find_open = false;
         self.find = FindState::new();
@@ -1599,6 +1604,8 @@ impl Editor {
     }
 
     fn activate_tab(&mut self, index: usize) {
+        self.terminal.focused = false;
+        self.preedit.clear();
         if index == self.tabs.index || index >= self.tabs.len() {
             return;
         }
@@ -2007,6 +2014,7 @@ impl Editor {
     }
 
     fn open_find(&mut self, replace_mode: bool) {
+        self.terminal.focused = false;
         if !self.find_open {
             self.find_return = Some((
                 self.tabs.active.buffer.version(),
@@ -2262,6 +2270,7 @@ impl Editor {
     }
 
     fn open_goto(&mut self) {
+        self.terminal.focused = false;
         self.find_open = false;
         self.find.cancel_request();
         self.goto = Some(String::new());
@@ -2536,6 +2545,7 @@ impl Editor {
                 self.window.request_redraw();
             }
             WindowEvent::Focused(false) => {
+                self.terminal.drag = None;
                 #[cfg(target_os = "macos")]
                 if let Some(preview) = &mut self.markdown_preview {
                     preview.drag_offset = None;
@@ -2562,6 +2572,17 @@ impl Editor {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let previous = self.cursor_pos.replace(position);
+                if let Some(offset) = self.terminal.drag {
+                    let available = (self.search_top() - self.editor_top()) / self.scale()
+                        - self.minimum_editor_height()
+                        - TEXT_PAD;
+                    self.terminal.height = ((self.search_top() - position.y as f32 + offset)
+                        / self.scale())
+                    .clamp(TERMINAL_H, available.max(TERMINAL_H));
+                    self.clamp_scroll();
+                    self.window.request_redraw();
+                    return;
+                }
                 if let Some(offset) = self.sidebar_drag {
                     self.resize_sidebar(position.x as f32, offset);
                     return;
@@ -2581,6 +2602,7 @@ impl Editor {
                     && !self.mouse_down
                     && self.scrollbar_drag.is_none()
                     && (self.over_sidebar_divider(position) || self.over_preview_divider(position));
+                let over_terminal_divider = !has_menu && self.over_terminal_divider(position);
                 let over_location = !has_menu
                     && position.y as f32 >= self.renderer.height as f32 - STATUS_H * self.scale()
                     && self.status_position.contains(&(position.x as f32));
@@ -2590,7 +2612,9 @@ impl Editor {
                     .flatten();
                 let over_toolbar = (position.y as f32) < TOP_H * self.scale()
                     && self.toolbar_control_at(position.x as f32).is_some();
-                self.window.set_cursor(if over_divider {
+                self.window.set_cursor(if over_terminal_divider {
+                    CursorIcon::NsResize
+                } else if over_divider {
                     CursorIcon::EwResize
                 } else if matches!(
                     find_control,
@@ -2600,11 +2624,7 @@ impl Editor {
                 } else if over_toolbar
                     || over_location
                     || find_control.is_some()
-                    || (!has_menu
-                        && self.terminal_buttons().is_some_and(|(open, close)| {
-                            self.hovered(close)
-                                || (self.project_dir.is_some() && self.hovered(open))
-                        }))
+                    || (!has_menu && self.over_terminal_control(position))
                 {
                     CursorIcon::Pointer
                 } else if in_text {
@@ -2683,6 +2703,12 @@ impl Editor {
                         {
                             return;
                         }
+                        if self.menu_size().1 == 0.0 && self.over_terminal_divider(pos) {
+                            self.terminal.drag =
+                                self.terminal_bounds().map(|bounds| pos.y as f32 - bounds.y);
+                            self.window.set_cursor(CursorIcon::NsResize);
+                            return;
+                        }
                         if self.menu_size().1 == 0.0 && self.over_sidebar_divider(pos) {
                             self.sidebar_drag = Some(pos.x as f32 - self.tree_width());
                             self.window.set_cursor(CursorIcon::EwResize);
@@ -2739,6 +2765,7 @@ impl Editor {
                     }
                 }
                 ElementState::Released => {
+                    self.terminal.drag = None;
                     #[cfg(target_os = "macos")]
                     if let Some(preview) = &mut self.markdown_preview {
                         preview.drag_offset = None;
@@ -2781,6 +2808,10 @@ impl Editor {
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
                 };
                 let over_tree = self.cursor_pos.is_some_and(|pos| self.in_tree(pos));
+                if self.cursor_pos.is_some_and(|pos| self.in_terminal(pos)) {
+                    self.scroll_terminal(dy);
+                    return;
+                }
                 let visible = self.tree_visible_rows();
                 let row_h = self.tree_row_h();
                 if let Some(tree) = self.workspace.as_mut().filter(|_| over_tree) {
@@ -2827,6 +2858,11 @@ impl Editor {
             WindowEvent::Ime(ime) => match ime {
                 Ime::Commit(s) => {
                     mark("nib:ime_commit");
+                    if self.terminal_active() {
+                        self.preedit.clear();
+                        self.write_terminal(s.into_bytes());
+                        return;
+                    }
                     if let Some(picker) = &mut self.quick_open {
                         picker.query.push_str(&s);
                         picker.filter();
@@ -2854,6 +2890,11 @@ impl Editor {
                     }
                 }
                 Ime::Preedit(s, _) => {
+                    if self.terminal_active() {
+                        self.preedit = s;
+                        self.window.request_redraw();
+                        return;
+                    }
                     if self.find_open
                         || self.goto.is_some()
                         || self.recent_picker.is_some()
@@ -2887,6 +2928,19 @@ impl Editor {
     }
 
     fn handle_key(&mut self, ev: KeyEvent) {
+        if self.modifiers_control && ev.physical_key == PhysicalKey::Code(KeyCode::Backquote) {
+            if !ev.repeat {
+                if self.modifiers_shift {
+                    self.new_terminal();
+                } else {
+                    self.toggle_terminal();
+                }
+            }
+            return;
+        }
+        if self.terminal_key(&ev) {
+            return;
+        }
         let cmd = self.modifiers_super || self.modifiers_control;
         if self.tree_menu.is_some() {
             let window_command = cmd
@@ -3331,6 +3385,7 @@ pub enum Wake {
     CloseWindow(WindowId),
     DefinitionReady(WindowId),
     QuickOpenReady(WindowId),
+    TerminalReady(WindowId, u64),
     #[cfg(target_os = "macos")]
     ToggleMarkdownPreview(WindowId),
     #[cfg(target_os = "macos")]
@@ -3504,6 +3559,11 @@ impl ApplicationHandler<Wake> for App {
             Wake::DefinitionReady(id) => {
                 if let Some(editor) = self.editor(id) {
                     editor.apply_definition();
+                }
+            }
+            Wake::TerminalReady(id, terminal_id) => {
+                if let Some(editor) = self.editor(id) {
+                    editor.terminal_output_ready(terminal_id);
                 }
             }
             Wake::Branch(id, dir, branch) => {

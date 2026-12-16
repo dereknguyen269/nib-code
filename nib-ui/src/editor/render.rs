@@ -8,6 +8,7 @@ impl Editor {
     pub(super) fn draw(&mut self) {
         let frame_start = Instant::now();
         self.consume_dirty();
+        self.prepare_terminal();
         #[cfg(target_os = "macos")]
         self.layout_markdown_preview();
         let s = self.scale();
@@ -46,7 +47,11 @@ impl Editor {
             .active
             .buffer
             .offset_to_line_col(self.primary_head());
-        let preedit = self.preedit.clone();
+        let preedit = if self.terminal_active() {
+            String::new()
+        } else {
+            self.preedit.clone()
+        };
         let tree_rows = self
             .workspace
             .as_ref()
@@ -142,7 +147,7 @@ impl Editor {
                             let key = command.shortcut();
                             if key.is_empty() {
                                 name.to_owned()
-                            } else if key == "F12" {
+                            } else if key == "F12" || key.starts_with("Ctrl+") {
                                 format!("{name}    {key}")
                             } else {
                                 format!("{name}    {MOD_KEY}{key}")
@@ -285,7 +290,7 @@ impl Editor {
             }
             let y = line_y(line);
             let mut x = editor_x + self.x_for_offset(line, sel.head) - self.tabs.active.scroll_x_px;
-            if i == 0 && !self.preedit.is_empty() {
+            if i == 0 && !self.preedit.is_empty() && !self.terminal_active() {
                 paint_code(
                     x,
                     y + line_h - 3.0 * s,
@@ -299,6 +304,7 @@ impl Editor {
                 && menu_h == 0.0
                 && !self.find_open
                 && self.goto.is_none()
+                && !self.terminal_active()
             {
                 paint_code(
                     x,
@@ -430,6 +436,9 @@ impl Editor {
                 });
             }
         }
+        if let Some(body) = self.terminal_body() {
+            areas.extend(self.terminal.areas(body, s));
+        }
         areas.extend(
             labels
                 .iter()
@@ -507,7 +516,7 @@ impl Editor {
                 });
             }
         }
-        if !self.preedit.is_empty() && menu_h == 0.0 {
+        if !self.preedit.is_empty() && menu_h == 0.0 && !self.terminal_active() {
             if let (Some(sel), Some((_, b))) = (sels.first(), &self.preedit_cache) {
                 let (line, _) = self.tabs.active.buffer.offset_to_line_col(sel.head);
                 let y = line_y(line);

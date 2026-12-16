@@ -22,6 +22,7 @@ pub(crate) enum Command {
     #[cfg(target_os = "macos")]
     ToggleMarkdownPreview,
     ToggleTerminal,
+    NewTerminal,
     OpenTerminal,
     NewWindow,
     OpenFolderInNewWindow,
@@ -67,6 +68,7 @@ impl ToolbarMenu {
                 Command::ResetTextSize,
                 Command::SwitchTheme,
                 Command::ToggleTerminal,
+                Command::NewTerminal,
                 Command::OpenTerminal,
             ],
             Self::Window => &[
@@ -101,6 +103,7 @@ impl Command {
             #[cfg(target_os = "macos")]
             Self::ToggleMarkdownPreview => "Toggle Markdown Preview",
             Self::ToggleTerminal => "Toggle Terminal Panel",
+            Self::NewTerminal => "New Terminal",
             Self::OpenTerminal => "Open in Terminal",
             Self::NewWindow => "New Window",
             Self::OpenFolderInNewWindow => "Open Folder in New Window…",
@@ -122,6 +125,8 @@ impl Command {
             Self::GoToDefinition => "F12",
             Self::SearchFunctions => "T",
             Self::ToggleSidebar => "B",
+            Self::ToggleTerminal => "Ctrl+`",
+            Self::NewTerminal => "Ctrl+Shift+`",
             #[cfg(target_os = "macos")]
             Self::ToggleMarkdownPreview => "Shift+M",
             Self::IncreaseTextSize => "=",
@@ -190,6 +195,7 @@ impl Editor {
                     .send_event(Wake::ToggleMarkdownPreview(self.window.id()));
             }
             Command::ToggleTerminal => self.toggle_terminal(),
+            Command::NewTerminal => self.new_terminal(),
             Command::OpenTerminal => self.launch_terminal(),
             Command::NewWindow => self.new_window(None),
             Command::OpenFolderInNewWindow => self.pick_folder(true),

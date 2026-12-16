@@ -56,6 +56,32 @@ The app icon source is [AppIcon.svg](packaging/AppIcon.svg). Run
 generates it automatically if it is missing. The matching wordmark is
 [NibLogo.svg](packaging/NibLogo.svg).
 
+## GitHub Actions releases
+
+The [CI workflow](.github/workflows/ci.yml) checks formatting, runs Clippy and
+tests, and builds macOS packages on Apple Silicon and Intel runners. Successful runs
+uploads architecture-specific DMG and ZIP files as workflow artifacts.
+
+To publish a [GitHub Release](https://github.com/dereknguyen269/nib-code/releases),
+set the version in `nib/Cargo.toml`, commit and push the changes, then push a
+matching `v` tag. For the current `0.1.0` version:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+After both builds and their checks succeed, the workflow uploads four packages
+(`Nib-0.1.0-macos-arm64.dmg`, `.zip`, and the corresponding `x86_64` files) and
+`SHA256SUMS`, then publishes the release with generated release notes. Tags must
+match the app version exactly; versions such as `0.2.0-beta.1` publish as
+prereleases. The workflow uses GitHub's automatic token; no release token secret
+is needed. The macOS packages remain ad-hoc signed and are not notarized.
+
+To retry a failed release, rerun the workflow for that tag (or use **Actions →
+CI → Run workflow** with the tag selected). Existing drafts can resume; published
+releases are preserved, so use a new version tag for a new build.
+
 ## Browse a workspace
 
 Choose **File → Open Folder…** or press **⌘Shift+O** (**Ctrl+Shift+O** on other platforms) to add a project to the current window. Use **+** in the Explorer header to open more projects alongside it. Right-click a project root and choose **Remove from Workspace** to hide it while keeping its files and open tabs.
@@ -94,9 +120,27 @@ Press **⌘Shift+P** (**Ctrl+Shift+P** on other platforms) or type `>` in Quick 
 to search menu commands. Type part of a command name, then press **Enter** to run it.
 
 The header shows the project name and current Git branch when available.
-**Open in Terminal** launches a separate terminal in the active project folder
-or the file's parent directory. Use **View → Toggle Terminal Panel** to show or
-hide the launcher. It starts closed and collapses automatically when the editor runs low on vertical space.
+Press **Ctrl+`** or choose **View → Toggle Terminal Panel** to open the built-in
+terminal. It runs your login shell in the active project folder (or the current
+file's parent directory), with ANSI colors, tab completion, command history,
+Ctrl+C, and 5,000 lines of scrollback. Click the terminal to focus it; click the
+editor to return to editing. Drag the panel's top edge to resize it and scroll
+with the mouse wheel or Shift+PageUp/PageDown. Typing returns to the live prompt.
+Use **⌘V** to paste (**Ctrl+Shift+V** elsewhere); **Copy** or **⌘C**
+(**Ctrl+Shift+C** elsewhere) copies the visible terminal output.
+
+Click **+ New**, press **Ctrl+Shift+`**, or choose **View → New Terminal** to start
+another shell in the current project folder. Switch with the terminal tabs or
+**Ctrl+PageUp/PageDown** while the terminal is focused. If the tabs overflow,
+use **‹ / ›** to reach the others. Each terminal keeps its own shell, working
+directory, command history, and scrollback. The **×** on a terminal tab closes
+that session; the other shells keep running.
+
+**Restart** replaces only the selected shell in the current project folder.
+**Hide** keeps all terminal sessions running; reopening the panel restores the
+selected terminal. Closing the editor window ends all of its shells. The panel starts
+closed and collapses when vertical space is limited. **View → Open in Terminal**
+still launches a separate system terminal.
 
 **View → Switch Color Theme** toggles between dark and light and remembers the choice.
 The Find bar provides clickable match navigation, search options, and replace

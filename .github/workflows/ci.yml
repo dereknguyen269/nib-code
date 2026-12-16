@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,6 +32,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Read version and validate release tag
+        id: package
+        shell: bash
+        run: |
+          version="$(awk -F'"' '/^version *=/{print $2; exit}' nib/Cargo.toml)"
+          test -n "$version"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag $GITHUB_REF_NAME must match nib/Cargo.toml version v$version."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
         run: |
@@ -61,11 +73,91 @@ jobs:
       - name: Build app and disk image
         run: scripts/bundle-app.sh --dmg
 
-      - name: Upload disk image
+      - name: Package architecture-specific downloads
+        env:
+          APP_VERSION: ${{ steps.package.outputs.version }}
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          lipo dist/Nib.app/Contents/MacOS/nib -verify_arch "$PACKAGE_ARCH"
+          package="dist/Nib-$APP_VERSION-macos-$PACKAGE_ARCH"
+          mv "dist/Nib-$APP_VERSION.dmg" "$package.dmg"
+          ditto -c -k --sequesterRsrc --keepParent dist/Nib.app "$package.zip"
+
+      - name: Upload release packages
         uses: actions/upload-artifact@v7
         with:
           name: Nib-macos-${{ matrix.arch }}
-          path: dist/Nib-*.dmg
+          path: |
+            dist/Nib-*.dmg
+            dist/Nib-*.zip
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+
+  release:
+    name: Publish GitHub Release
+    needs: macos
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: Nib-macos-*
+          merge-multiple: true
+          path: release
+
+      - name: Verify complete downloads and generate checksums
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        working-directory: release
+        shell: bash
+        run: |
+          version="${RELEASE_TAG#v}"
+          packages=()
+          for arch in arm64 x86_64; do
+            for extension in dmg zip; do
+              package="Nib-$version-macos-$arch.$extension"
+              test -s "$package"
+              packages+=("$package")
+            done
+          done
+          sha256sum "${packages[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - name: Upload assets and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        working-directory: release
+        shell: bash
+        run: |
+          # Published releases stay intact; a failed draft upload can be retried.
+          if draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)"; then
+            if [[ "$draft" != true ]]; then
+              echo "::error::Release $RELEASE_TAG is already published. Use a new version tag."
+              exit 1
+            fi
+          else
+            cat > "$RUNNER_TEMP/nib-release-notes.md" <<'NOTES'
+          Download the macOS package for your Mac:
+          - **arm64**: Apple Silicon (M-series).
+          - **x86_64**: Intel.
+
+          Open the DMG and drag Nib to Applications, or extract the ZIP.
+          These builds are ad-hoc signed and are not notarized by Apple.
+          Download SHA256SUMS alongside your chosen package, then verify it with `shasum -a 256 --ignore-missing -c SHA256SUMS`.
+          NOTES
+            options=(--draft --verify-tag --title "Nib $RELEASE_TAG" --generate-notes --notes-file "$RUNNER_TEMP/nib-release-notes.md")
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              options+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "${options[@]}"
+          fi
+          gh release upload "$RELEASE_TAG" Nib-*.dmg Nib-*.zip SHA256SUMS --clobber
+          gh release edit "$RELEASE_TAG" --draft=false

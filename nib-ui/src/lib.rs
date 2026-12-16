@@ -12,6 +12,7 @@ mod safety;
 mod session;
 mod settings;
 mod syntax;
+mod terminal;
 mod workspace;
 
 use std::sync::OnceLock;

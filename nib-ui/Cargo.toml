@@ -8,6 +8,8 @@ nib-core = { path = "../nib-core" }
 winit = "0.30"
 wgpu = "25"
 glyphon = "0.9"
+# Fit fallback monospace faces to the terminal cell grid, including bold/italic.
+cosmic-text = { version = "0.14", default-features = false, features = ["monospace_fallback"] }
 pollster = "0.3"
 rfd = "0.15"
 bytemuck = { version = "1", features = ["derive"] }
@@ -16,6 +18,8 @@ arboard = { version = "3.7.0", default-features = false }
 serde_json = "1"
 url = "2"
 tempfile = "3"
+portable-pty = "0.9"
+vt100 = "0.16"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }

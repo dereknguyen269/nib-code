@@ -37,11 +37,11 @@ impl Bounds {
         Self { x, y, w, h }
     }
 
-    fn right(self) -> f32 {
+    pub(super) fn right(self) -> f32 {
         self.x + self.w
     }
 
-    fn bottom(self) -> f32 {
+    pub(super) fn bottom(self) -> f32 {
         self.y + self.h
     }
 
