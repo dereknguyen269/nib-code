@@ -82,6 +82,40 @@ To retry a failed release, rerun the workflow for that tag (or use **Actions →
 CI → Run workflow** with the tag selected). Existing drafts can resume; published
 releases are preserved, so use a new version tag for a new build.
 
+## In-app updates on macOS
+
+Updater-enabled builds add **Nib → Check for Updates…**. Install the first
+updater-enabled build manually into Applications. Later builds can be installed
+from the menu. Sparkle verifies the signed update feed and download, then
+handles installation and relaunch.
+
+To package updates, extract an official [Sparkle distribution](https://github.com/sparkle-project/Sparkle/releases)
+(version 2.9 or later) on a Mac with both Rust targets installed. Generate a
+dedicated signing key in your login Keychain and set the deployment values:
+
+```sh
+export NIB_SPARKLE_DIR=/absolute/path/to/extracted/Sparkle
+export NIB_UPDATE_KEY_ACCOUNT=nib-updates
+"$NIB_SPARKLE_DIR/bin/generate_keys" --account "$NIB_UPDATE_KEY_ACCOUNT"
+export NIB_UPDATE_PUBLIC_KEY="$("$NIB_SPARKLE_DIR/bin/generate_keys" --account "$NIB_UPDATE_KEY_ACCOUNT" -p)"
+export NIB_UPDATE_FEED_URL=https://downloads.example.com/nib/appcast.xml
+scripts/package-update.sh
+```
+
+The script produces a universal ZIP and its signed `appcast.xml` under
+`dist/updates/<version>/`. Publish the ZIP beside the feed at the configured
+HTTPS location, then publish `appcast.xml`. The host needs to serve both files
+to every installed app. A private GitHub release alone cannot serve that role.
+Keep the same feed URL and signing key for future updates. Bump the version in
+`nib/Cargo.toml` for each update and update `Cargo.lock` to match. Preserve a
+secure backup of the private key. Only the public key goes into the app.
+
+Before publishing an update, test it on a Mac by installing an older
+updater-enabled build, pointing both builds at the same staging feed, and
+checking for updates with a document open. The regular GitHub Actions packages
+use the default bundling configuration. Build and publish signed update feeds
+separately with the script above.
+
 ## Browse a workspace
 
 Choose **File → Open Folder…** or press **⌘Shift+O** (**Ctrl+Shift+O** on other platforms) to add a project to the current window. Use **+** in the Explorer header to open more projects alongside it. Right-click a project root and choose **Remove from Workspace** to hide it while keeping its files and open tabs.
