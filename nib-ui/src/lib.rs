@@ -8,6 +8,8 @@ pub mod find;
 mod gpu;
 mod macos_open;
 #[cfg(target_os = "macos")]
+mod macos_settings;
+#[cfg(target_os = "macos")]
 mod macos_update;
 mod quick_open;
 mod safety;

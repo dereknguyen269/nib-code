@@ -1319,9 +1319,18 @@ impl Editor {
 
     fn set_editor_font_size(&mut self, size: f32) {
         let size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if !self.apply_editor_font_size(size) {
+            return;
+        }
+        if let Err(err) = self.settings.save() {
+            self.tabs.active.status_error = Some(format!("Could not save text size: {err}"));
+        }
+    }
+
+    fn apply_editor_font_size(&mut self, size: f32) -> bool {
         let previous = self.settings.font_size;
         if size == previous {
-            return;
+            return false;
         }
         self.settings.font_size = size;
         self.chrome_cache.remove(&LabelStyle::LineNumber);
@@ -1335,10 +1344,8 @@ impl Editor {
         self.cache.clear();
         self.preedit_cache = None;
         self.clamp_scroll();
-        if let Err(err) = self.settings.save() {
-            self.tabs.active.status_error = Some(format!("Could not save text size: {err}"));
-        }
         self.window.request_redraw();
+        true
     }
 
     fn apply_theme(&mut self, theme: Theme) {
@@ -3381,6 +3388,8 @@ pub enum Wake {
     NewWindow(WindowId, Option<PathBuf>),
     CloseWindow(WindowId),
     SetTheme(WindowId, Theme),
+    #[cfg(target_os = "macos")]
+    ShowSettings,
     DefinitionReady(WindowId),
     QuickOpenReady(WindowId),
     TerminalReady(WindowId, u64),
@@ -3544,6 +3553,23 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             Wake::CloseWindow(id) => self.close_window(event_loop, id),
+            #[cfg(target_os = "macos")]
+            Wake::ShowSettings => {
+                if let Some(settings) = crate::macos_settings::edit(Settings::load()) {
+                    if let Err(err) = settings.save() {
+                        if let Some(editor) = self.editors.last_mut() {
+                            editor.tabs.active.status_error =
+                                Some(format!("Could not save settings: {err}"));
+                            editor.window.request_redraw();
+                        }
+                        return;
+                    }
+                    for editor in &mut self.editors {
+                        editor.apply_editor_font_size(settings.font_size);
+                        editor.apply_theme(settings.theme);
+                    }
+                }
+            }
             Wake::SetTheme(id, theme) => {
                 if let Some(editor) = self.editor(id) {
                     let mut settings = Settings::load();

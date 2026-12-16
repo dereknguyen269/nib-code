@@ -59,8 +59,9 @@ generates it automatically if it is missing. The matching wordmark is
 ## GitHub Actions releases
 
 The [CI workflow](.github/workflows/ci.yml) checks formatting, runs Clippy and
-tests, and builds macOS packages on Apple Silicon and Intel runners. Successful runs
-uploads architecture-specific DMG and ZIP files as workflow artifacts.
+tests, and builds macOS packages on Apple Silicon and Intel runners. CI runs
+on pushes to `main` and on release tags. Successful runs upload
+architecture-specific DMG and ZIP files as workflow artifacts.
 
 To publish a [GitHub Release](https://github.com/dereknguyen269/nib-code/releases),
 set the version in `nib/Cargo.toml`, commit and push the changes, then push a
@@ -81,6 +82,9 @@ is needed. The macOS packages remain ad-hoc signed and are not notarized.
 To retry a failed release, rerun the workflow for that tag (or use **Actions →
 CI → Run workflow** with the tag selected). Existing drafts can resume; published
 releases are preserved, so use a new version tag for a new build.
+
+On macOS, choose **Nib → Settings…** or press **⌘,** to change the
+color theme and editor text size across open windows.
 
 ## In-app updates on macOS
 

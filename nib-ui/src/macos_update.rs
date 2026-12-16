@@ -53,17 +53,22 @@ fn install_menu_item(main: MainThreadMarker) -> Option<Retained<AnyObject>> {
     // SAFETY: the menu and its target are main-thread AppKit objects. The
     // application delegate stays alive even when the updater is unavailable.
     unsafe {
-        let title = NSString::from_str("Check for Updates…");
-        let key = NSString::from_str("");
-        let item: Allocated<AnyObject> = msg_send![menu_item_class, alloc];
-        let item: Option<Retained<AnyObject>> = msg_send![
-            item,
-            initWithTitle: &*title,
-            action: action,
-            keyEquivalent: &*key,
-        ];
-        let item = item?;
-        let _: () = msg_send![&item, setTarget: target];
+        let insert_item =
+            |title: &str, key: &str, action: Sel, target: *const AnyObject, index: isize| {
+                let title = NSString::from_str(title);
+                let key = NSString::from_str(key);
+                let item: Allocated<AnyObject> = msg_send![menu_item_class, alloc];
+                let item: Option<Retained<AnyObject>> = msg_send![
+                    item,
+                    initWithTitle: &*title,
+                    action: action,
+                    keyEquivalent: &*key,
+                ];
+                let item = item?;
+                let _: () = msg_send![&item, setTarget: target];
+                let _: () = msg_send![&app_menu, insertItem: &*item, atIndex: index];
+                Some(())
+            };
         let count: isize = msg_send![&app_menu, numberOfItems];
         // Match AppKit's Quit action so this also works with localized menu titles.
         let update_index = (0..count)
@@ -76,7 +81,14 @@ fn install_menu_item(main: MainThreadMarker) -> Option<Retained<AnyObject>> {
                 })
             })
             .unwrap_or(count);
-        let _: () = msg_send![&app_menu, insertItem: &*item, atIndex: update_index];
+        insert_item(
+            "Settings…",
+            ",",
+            sel!(nibShowSettings:),
+            Retained::as_ptr(&delegate).cast::<AnyObject>(),
+            update_index,
+        )?;
+        insert_item("Check for Updates…", "", action, target, update_index + 1)?;
         if let Some(controller) = &controller {
             let _: () = msg_send![controller, startUpdater];
         }
