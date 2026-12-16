@@ -119,6 +119,11 @@ when the scan or match limit is reached. Narrow the keyword to refine results.
 Press **⌘Shift+P** (**Ctrl+Shift+P** on other platforms) or type `>` in Quick Open
 to search menu commands. Type part of a command name, then press **Enter** to run it.
 
+Choose **View → Color Theme: Light** or **View → Color Theme: Dark** to change
+the appearance of all open Nib windows. The View menu marks the active theme,
+and Nib saves the selection for future launches. Both choices are also
+available in the command palette.
+
 The header shows the project name and current Git branch when available.
 Press **Ctrl+`** or choose **View → Toggle Terminal Panel** to open the built-in
 terminal. It runs your login shell in the active project folder (or the current

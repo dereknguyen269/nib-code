@@ -18,6 +18,7 @@ pub(crate) enum Command {
     IncreaseTextSize,
     DecreaseTextSize,
     ResetTextSize,
+    SetTheme(Theme),
     SwitchTheme,
     #[cfg(target_os = "macos")]
     ToggleMarkdownPreview,
@@ -41,6 +42,7 @@ impl ToolbarMenu {
         [Self::File, Self::View, Self::Window]
             .into_iter()
             .flat_map(|menu| menu.actions().iter().copied())
+            .chain([Command::SwitchTheme])
     }
 
     pub(super) fn actions(self) -> &'static [Command] {
@@ -66,7 +68,8 @@ impl ToolbarMenu {
                 Command::IncreaseTextSize,
                 Command::DecreaseTextSize,
                 Command::ResetTextSize,
-                Command::SwitchTheme,
+                Command::SetTheme(Theme::Light),
+                Command::SetTheme(Theme::Dark),
                 Command::ToggleTerminal,
                 Command::NewTerminal,
                 Command::OpenTerminal,
@@ -99,6 +102,8 @@ impl Command {
             Self::IncreaseTextSize => "Increase Editor Text Size",
             Self::DecreaseTextSize => "Decrease Editor Text Size",
             Self::ResetTextSize => "Reset Editor Text Size",
+            Self::SetTheme(Theme::Light) => "Color Theme: Light",
+            Self::SetTheme(Theme::Dark) => "Color Theme: Dark",
             Self::SwitchTheme => "Switch Color Theme",
             #[cfg(target_os = "macos")]
             Self::ToggleMarkdownPreview => "Toggle Markdown Preview",
@@ -187,7 +192,15 @@ impl Editor {
             Command::IncreaseTextSize => self.set_editor_font_size(self.settings.font_size + 1.0),
             Command::DecreaseTextSize => self.set_editor_font_size(self.settings.font_size - 1.0),
             Command::ResetTextSize => self.set_editor_font_size(DEFAULT_FONT_SIZE),
-            Command::SwitchTheme => self.toggle_theme(),
+            Command::SwitchTheme => self.run_action(Command::SetTheme(match self.settings.theme {
+                Theme::Dark => Theme::Light,
+                Theme::Light => Theme::Dark,
+            })),
+            Command::SetTheme(theme) => {
+                let _ = self
+                    .event_proxy
+                    .send_event(Wake::SetTheme(self.window.id(), theme));
+            }
             #[cfg(target_os = "macos")]
             Command::ToggleMarkdownPreview => {
                 let _ = self

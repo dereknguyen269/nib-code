@@ -1341,20 +1341,17 @@ impl Editor {
         self.window.request_redraw();
     }
 
-    fn toggle_theme(&mut self) {
-        self.settings.theme = match self.settings.theme {
-            Theme::Dark => Theme::Light,
-            Theme::Light => Theme::Dark,
-        };
-        self.palette = Palette::new(self.settings.theme);
+    fn apply_theme(&mut self, theme: Theme) {
+        if self.settings.theme == theme {
+            return;
+        }
+        self.settings.theme = theme;
+        self.palette = Palette::new(theme);
         self.cache.clear();
+        self.menu_cache.clear();
         #[cfg(target_os = "macos")]
         self.schedule_markdown_preview();
-        self.window
-            .set_theme(Some(window_theme(self.settings.theme)));
-        if let Err(err) = self.settings.save() {
-            self.tabs.active.status_error = Some(format!("Could not save theme: {err}"));
-        }
+        self.window.set_theme(Some(window_theme(theme)));
         self.window.request_redraw();
     }
 
@@ -3383,6 +3380,7 @@ pub enum Wake {
     OpenPaths,
     NewWindow(WindowId, Option<PathBuf>),
     CloseWindow(WindowId),
+    SetTheme(WindowId, Theme),
     DefinitionReady(WindowId),
     QuickOpenReady(WindowId),
     TerminalReady(WindowId, u64),
@@ -3544,6 +3542,21 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             Wake::CloseWindow(id) => self.close_window(event_loop, id),
+            Wake::SetTheme(id, theme) => {
+                if let Some(editor) = self.editor(id) {
+                    let mut settings = Settings::load();
+                    settings.theme = theme;
+                    if let Err(err) = settings.save() {
+                        editor.tabs.active.status_error =
+                            Some(format!("Could not save theme: {err}"));
+                        editor.window.request_redraw();
+                        return;
+                    }
+                    for editor in &mut self.editors {
+                        editor.apply_theme(theme);
+                    }
+                }
+            }
             #[cfg(target_os = "macos")]
             Wake::ToggleMarkdownPreview(id) => {
                 if let Some(editor) = self.editor(id) {
