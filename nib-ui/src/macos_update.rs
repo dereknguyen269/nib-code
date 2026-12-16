@@ -65,7 +65,18 @@ fn install_menu_item(main: MainThreadMarker) -> Option<Retained<AnyObject>> {
         let item = item?;
         let _: () = msg_send![&item, setTarget: target];
         let count: isize = msg_send![&app_menu, numberOfItems];
-        let _: () = msg_send![&app_menu, insertItem: &*item, atIndex: count.min(1)];
+        // Match AppKit's Quit action so this also works with localized menu titles.
+        let update_index = (0..count)
+            .find(|&index| {
+                let candidate: Option<Retained<AnyObject>> =
+                    msg_send![&app_menu, itemAtIndex: index];
+                candidate.is_some_and(|candidate| {
+                    let action: Option<Sel> = msg_send![&candidate, action];
+                    action == Some(sel!(terminate:))
+                })
+            })
+            .unwrap_or(count);
+        let _: () = msg_send![&app_menu, insertItem: &*item, atIndex: update_index];
         if let Some(controller) = &controller {
             let _: () = msg_send![controller, startUpdater];
         }
