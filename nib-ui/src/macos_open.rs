@@ -173,6 +173,11 @@ mod imp {
                 supports_secure_restorable_state
                     as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
             );
+            builder.add_method::<AnyObject, _>(
+                sel!(nibShowUpdateOptions:),
+                crate::macos_update::show_update_options
+                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
         }
         let subclass = builder.register();
         // SAFETY: subclassing winit's delegate adds no ivars and overrides no

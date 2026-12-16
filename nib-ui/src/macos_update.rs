@@ -1,14 +1,14 @@
-//! Installs Sparkle's standard update UI in updater-enabled macOS bundles.
+//! Adds the native update command and connects it to Sparkle when available.
 
 use std::cell::OnceCell;
 use std::ptr;
 
 use objc2::msg_send;
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::sel;
-use objc2_app_kit::NSApplication;
-use objc2_foundation::{MainThreadMarker, NSString};
+use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSWorkspace};
+use objc2_foundation::{MainThreadMarker, NSString, NSURL};
 
 thread_local! {
     // NSMenuItem does not retain its target. Keep the controller for the app's lifetime.
@@ -24,20 +24,6 @@ pub(crate) fn install() {
 }
 
 fn install_menu_item(main: MainThreadMarker) -> Option<Retained<AnyObject>> {
-    let executable = std::env::current_exe().ok()?;
-    let macos = executable.parent()?;
-    let contents = macos.parent()?;
-    if macos.file_name()? != "MacOS"
-        || contents.file_name()? != "Contents"
-        || contents.parent()?.extension()? != "app"
-    {
-        return None;
-    }
-    let framework = contents.join("Frameworks/Sparkle.framework/Sparkle");
-    if !framework.is_file() {
-        return None;
-    }
-
     let app = NSApplication::sharedApplication(main);
     // SAFETY: AppKit's menu selectors run on the main thread and return retained
     // references. winit creates the application menu before the first window.
@@ -54,6 +40,54 @@ fn install_menu_item(main: MainThreadMarker) -> Option<Retained<AnyObject>> {
         submenu?
     };
 
+    let controller = load_controller();
+    let delegate = app.delegate()?;
+    let (target, action) = match &controller {
+        Some(controller) => (Retained::as_ptr(controller), sel!(checkForUpdates:)),
+        None => (
+            Retained::as_ptr(&delegate).cast::<AnyObject>(),
+            sel!(nibShowUpdateOptions:),
+        ),
+    };
+    let menu_item_class = AnyClass::get(c"NSMenuItem")?;
+    // SAFETY: the menu and its target are main-thread AppKit objects. The
+    // application delegate stays alive even when the updater is unavailable.
+    unsafe {
+        let title = NSString::from_str("Check for Updates…");
+        let key = NSString::from_str("");
+        let item: Allocated<AnyObject> = msg_send![menu_item_class, alloc];
+        let item: Option<Retained<AnyObject>> = msg_send![
+            item,
+            initWithTitle: &*title,
+            action: action,
+            keyEquivalent: &*key,
+        ];
+        let item = item?;
+        let _: () = msg_send![&item, setTarget: target];
+        let count: isize = msg_send![&app_menu, numberOfItems];
+        let _: () = msg_send![&app_menu, insertItem: &*item, atIndex: count.min(1)];
+        if let Some(controller) = &controller {
+            let _: () = msg_send![controller, startUpdater];
+        }
+    }
+    controller
+}
+
+fn load_controller() -> Option<Retained<AnyObject>> {
+    let executable = std::env::current_exe().ok()?;
+    let macos = executable.parent()?;
+    let contents = macos.parent()?;
+    if macos.file_name()? != "MacOS"
+        || contents.file_name()? != "Contents"
+        || contents.parent()?.extension()? != "app"
+    {
+        return None;
+    }
+    let framework = contents.join("Frameworks/Sparkle.framework/Sparkle");
+    if !framework.is_file() {
+        return None;
+    }
+
     // SAFETY: the library comes from the installed app bundle. Keep it loaded
     // for the process lifetime because it registers Objective-C classes.
     let library = match unsafe { libloading::Library::new(&framework) } {
@@ -66,33 +100,38 @@ fn install_menu_item(main: MainThreadMarker) -> Option<Retained<AnyObject>> {
     std::mem::forget(library);
 
     let controller_class = AnyClass::get(c"SPUStandardUpdaterController")?;
-    let menu_item_class = AnyClass::get(c"NSMenuItem")?;
-    // SAFETY: these are the public Sparkle and AppKit initializers and actions.
-    // Their objects are used only on the main thread.
+    // SAFETY: this is the public Sparkle initializer, called on the main thread.
     unsafe {
         let controller: Allocated<AnyObject> = msg_send![controller_class, alloc];
-        let controller: Option<Retained<AnyObject>> = msg_send![
+        msg_send![
             controller,
             initWithStartingUpdater: Bool::NO,
             updaterDelegate: ptr::null::<AnyObject>(),
             userDriverDelegate: ptr::null::<AnyObject>(),
-        ];
-        let controller = controller?;
+        ]
+    }
+}
 
-        let title = NSString::from_str("Check for Updates…");
-        let key = NSString::from_str("");
-        let item: Allocated<AnyObject> = msg_send![menu_item_class, alloc];
-        let item: Option<Retained<AnyObject>> = msg_send![
-            item,
-            initWithTitle: &*title,
-            action: sel!(checkForUpdates:),
-            keyEquivalent: &*key,
-        ];
-        let item = item?;
-        let _: () = msg_send![&item, setTarget: &*controller];
-        let count: isize = msg_send![&app_menu, numberOfItems];
-        let _: () = msg_send![&app_menu, insertItem: &*item, atIndex: count.min(1)];
-        let _: () = msg_send![&controller, startUpdater];
-        Some(controller)
+/// AppKit action installed on the native application delegate.
+pub(crate) extern "C" fn show_update_options(
+    _this: *mut AnyObject,
+    _selector: Sel,
+    _sender: *mut AnyObject,
+) {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let alert = NSAlert::new(main);
+    alert.setMessageText(&NSString::from_str("Check for Updates"));
+    alert.setInformativeText(&NSString::from_str(
+        "This build uses manual updates. Open GitHub Releases to check for a newer version.",
+    ));
+    alert.addButtonWithTitle(&NSString::from_str("Open GitHub Releases"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    if alert.runModal() == NSAlertFirstButtonReturn {
+        let url = NSString::from_str("https://github.com/dereknguyen269/nib-code/releases");
+        if let Some(url) = NSURL::URLWithString(&url) {
+            NSWorkspace::sharedWorkspace().openURL(&url);
+        }
     }
 }

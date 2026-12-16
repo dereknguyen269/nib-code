@@ -84,9 +84,10 @@ releases are preserved, so use a new version tag for a new build.
 
 ## In-app updates on macOS
 
-Updater-enabled builds add **Nib → Check for Updates…**. Install the first
-updater-enabled build manually into Applications. Later builds can be installed
-from the menu. Sparkle verifies the signed update feed and download, then
+On macOS, choose **Nib → Check for Updates…** in the system menu bar.
+Standard builds offer to open GitHub Releases in your browser. To install
+updates directly from the menu, first install an updater-enabled build in
+Applications. Sparkle verifies the signed update feed and download, then
 handles installation and relaunch.
 
 To package updates, extract an official [Sparkle distribution](https://github.com/sparkle-project/Sparkle/releases)
