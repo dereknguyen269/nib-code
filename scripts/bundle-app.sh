@@ -46,7 +46,7 @@ if [ "$BUILD" = 1 ]; then
         echo "missing rust target $target — run: rustup target add $target" >&2
         exit 1
       fi
-      cargo build --release -p nib --target "$target"
+      cargo build --release --locked -p nib --target "$target"
     done
     mkdir -p "$DIST"
     BIN="$DIST/$EXEC_NAME-universal"
@@ -56,7 +56,7 @@ if [ "$BUILD" = 1 ]; then
       -output "$BIN"
     echo "lipo: $(lipo -archs "$BIN")"
   else
-    cargo build --release -p nib
+    cargo build --release --locked -p nib
     BIN="target/release/$EXEC_NAME"
   fi
 fi

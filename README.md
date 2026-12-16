@@ -237,6 +237,12 @@ cargo test -p nib-core
 cargo run --release -p nib-core --example perf
 ```
 
+GitHub Actions runs formatting, Clippy, workspace tests, and release packaging
+on Apple Silicon and Intel Macs for pushes and pull requests. It can also be
+started manually from the Actions tab. Each successful build uploads a
+`Nib-macos-arm64` or `Nib-macos-x86_64` artifact containing the ad-hoc signed
+DMG, available for 14 days.
+
 For rendering or input changes, follow the manual visual and IME checklist in
 [PHASE2.md](PHASE2.md). Vietnamese Telex/VNI composition and the remaining manual
 checks are still pending verification. The roadmap and implementation reports
