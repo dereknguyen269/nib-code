@@ -1,0 +1,200 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    NewFile,
+    OpenFile,
+    OpenFolder,
+    RecentFiles,
+    Save,
+    CloseTab,
+    Find,
+    FindInProject,
+    GoToLine,
+    Reload,
+    GoToDefinition,
+    SearchFunctions,
+    ToggleSidebar,
+    IncreaseTextSize,
+    DecreaseTextSize,
+    ResetTextSize,
+    SwitchTheme,
+    #[cfg(target_os = "macos")]
+    ToggleMarkdownPreview,
+    ToggleTerminal,
+    OpenTerminal,
+    NewWindow,
+    OpenFolderInNewWindow,
+    CloseWindow,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolbarMenu {
+    File,
+    View,
+    Window,
+}
+
+impl ToolbarMenu {
+    pub(super) fn commands() -> impl Iterator<Item = Command> {
+        [Self::File, Self::View, Self::Window]
+            .into_iter()
+            .flat_map(|menu| menu.actions().iter().copied())
+    }
+
+    pub(super) fn actions(self) -> &'static [Command] {
+        match self {
+            Self::File => &[
+                Command::NewFile,
+                Command::OpenFile,
+                Command::OpenFolder,
+                Command::RecentFiles,
+                Command::Save,
+                Command::CloseTab,
+                Command::Find,
+                Command::FindInProject,
+                Command::GoToLine,
+                Command::Reload,
+                Command::GoToDefinition,
+                Command::SearchFunctions,
+            ],
+            Self::View => &[
+                Command::ToggleSidebar,
+                #[cfg(target_os = "macos")]
+                Command::ToggleMarkdownPreview,
+                Command::IncreaseTextSize,
+                Command::DecreaseTextSize,
+                Command::ResetTextSize,
+                Command::SwitchTheme,
+                Command::ToggleTerminal,
+                Command::OpenTerminal,
+            ],
+            Self::Window => &[
+                Command::NewWindow,
+                Command::OpenFolderInNewWindow,
+                Command::CloseWindow,
+            ],
+        }
+    }
+}
+
+impl Command {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NewFile => "New File",
+            Self::OpenFile => "Open File…",
+            Self::OpenFolder => "Open Folder…",
+            Self::RecentFiles => "Recent Files…",
+            Self::Save => "Save",
+            Self::CloseTab => "Close Tab",
+            Self::Find => "Find in File",
+            Self::FindInProject => "Find in Project…",
+            Self::GoToLine => "Go to Line…",
+            Self::Reload => "Reload from Disk…",
+            Self::GoToDefinition => "Go to Definition",
+            Self::SearchFunctions => "Search Functions…",
+            Self::ToggleSidebar => "Toggle Sidebar",
+            Self::IncreaseTextSize => "Increase Editor Text Size",
+            Self::DecreaseTextSize => "Decrease Editor Text Size",
+            Self::ResetTextSize => "Reset Editor Text Size",
+            Self::SwitchTheme => "Switch Color Theme",
+            #[cfg(target_os = "macos")]
+            Self::ToggleMarkdownPreview => "Toggle Markdown Preview",
+            Self::ToggleTerminal => "Toggle Terminal Panel",
+            Self::OpenTerminal => "Open in Terminal",
+            Self::NewWindow => "New Window",
+            Self::OpenFolderInNewWindow => "Open Folder in New Window…",
+            Self::CloseWindow => "Close Window",
+        }
+    }
+
+    pub(super) fn shortcut(self) -> &'static str {
+        match self {
+            Self::NewFile => "N",
+            Self::OpenFile => "O",
+            Self::OpenFolder => "Shift+O",
+            Self::RecentFiles => "E",
+            Self::Save => "S",
+            Self::CloseTab => "W",
+            Self::Find => "F",
+            Self::FindInProject => "Shift+F",
+            Self::GoToLine => "L",
+            Self::GoToDefinition => "F12",
+            Self::SearchFunctions => "T",
+            Self::ToggleSidebar => "B",
+            #[cfg(target_os = "macos")]
+            Self::ToggleMarkdownPreview => "Shift+M",
+            Self::IncreaseTextSize => "=",
+            Self::DecreaseTextSize => "−",
+            Self::ResetTextSize => "0",
+            Self::NewWindow => "Shift+N",
+            Self::CloseWindow => "Shift+W",
+            _ => "",
+        }
+    }
+}
+
+impl Editor {
+    pub(super) fn choose_toolbar_action(&mut self, index: usize) {
+        let Some(menu) = self.toolbar_menu.take() else {
+            return;
+        };
+        if let Some(&command) = menu.actions().get(index) {
+            self.run_action(command);
+        }
+    }
+
+    pub(super) fn action_enabled(&self, command: Command) -> bool {
+        match command {
+            Command::Save => !self.tabs.active.read_only,
+            Command::Reload => self.tabs.active.path.is_some(),
+            Command::IncreaseTextSize => self.settings.font_size < MAX_FONT_SIZE,
+            Command::DecreaseTextSize => self.settings.font_size > MIN_FONT_SIZE,
+            Command::ResetTextSize => self.settings.font_size != DEFAULT_FONT_SIZE,
+            Command::OpenTerminal => self.project_dir.is_some(),
+            #[cfg(target_os = "macos")]
+            Command::ToggleMarkdownPreview => {
+                self.markdown_preview.is_some() || self.markdown_path().is_some()
+            }
+            _ => true,
+        }
+    }
+
+    pub(super) fn run_action(&mut self, command: Command) {
+        if !self.action_enabled(command) {
+            self.window.request_redraw();
+            return;
+        }
+        match command {
+            Command::NewFile => self.new_file(),
+            Command::OpenFile => self.do_open(),
+            Command::OpenFolder => self.pick_folder(false),
+            Command::RecentFiles => self.toggle_recent_picker(),
+            Command::Save => self.do_save(),
+            Command::CloseTab => self.close_tab(self.tabs.index),
+            Command::Find => self.open_find(false),
+            Command::FindInProject => self.toggle_quick_open(SearchMode::Text),
+            Command::GoToLine => self.open_goto(),
+            Command::Reload => self.reload_from_disk(),
+            Command::GoToDefinition => self.go_to_definition(),
+            Command::SearchFunctions => self.toggle_quick_open(SearchMode::Functions),
+            Command::ToggleSidebar => self.toggle_sidebar(),
+            Command::IncreaseTextSize => self.set_editor_font_size(self.settings.font_size + 1.0),
+            Command::DecreaseTextSize => self.set_editor_font_size(self.settings.font_size - 1.0),
+            Command::ResetTextSize => self.set_editor_font_size(DEFAULT_FONT_SIZE),
+            Command::SwitchTheme => self.toggle_theme(),
+            #[cfg(target_os = "macos")]
+            Command::ToggleMarkdownPreview => {
+                let _ = self
+                    .event_proxy
+                    .send_event(Wake::ToggleMarkdownPreview(self.window.id()));
+            }
+            Command::ToggleTerminal => self.toggle_terminal(),
+            Command::OpenTerminal => self.launch_terminal(),
+            Command::NewWindow => self.new_window(None),
+            Command::OpenFolderInNewWindow => self.pick_folder(true),
+            Command::CloseWindow => self.close_window(),
+        }
+        self.window.request_redraw();
+    }
+}

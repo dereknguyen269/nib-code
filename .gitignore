@@ -1,0 +1,5 @@
+target/
+dist/
+spikes/*/target/
+results/*-run*.log
+results/big.txt

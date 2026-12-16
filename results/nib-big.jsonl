@@ -1,0 +1,3 @@
+{"renderer":"nib-wgpu","frames":3,"first_frame_ms":211.959,"text_ready_ms":224.240,"interactive_ms":224.240,"frame_times_ms":[30.518, 3.125, 3.814]}
+{"renderer":"nib-wgpu","frames":3,"first_frame_ms":151.280,"text_ready_ms":161.901,"interactive_ms":161.901,"frame_times_ms":[28.621, 3.376, 3.855]}
+{"renderer":"nib-wgpu","frames":3,"first_frame_ms":149.949,"text_ready_ms":160.445,"interactive_ms":160.445,"frame_times_ms":[28.29, 3.131, 3.846]}

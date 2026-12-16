@@ -1,0 +1,418 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub struct Row {
+    pub path: PathBuf,
+    pub depth: usize,
+    pub directory: bool,
+    pub expanded: bool,
+}
+
+pub struct Workspace {
+    pub rows: Vec<Row>,
+    pub scroll_rows: f32,
+}
+
+impl Workspace {
+    pub fn open(path: PathBuf) -> io::Result<Self> {
+        let mut workspace = Self {
+            rows: Vec::new(),
+            scroll_rows: 0.0,
+        };
+        workspace.add(path)?;
+        Ok(workspace)
+    }
+
+    pub fn roots(&self) -> impl Iterator<Item = &Path> {
+        self.rows
+            .iter()
+            .filter(|row| row.depth == 0)
+            .map(|row| row.path.as_path())
+    }
+
+    pub fn root_for(&self, path: &Path) -> Option<&Path> {
+        self.roots()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
+    }
+
+    pub fn add(&mut self, path: PathBuf) -> io::Result<()> {
+        let canonical = fs::canonicalize(&path)?;
+        if self
+            .roots()
+            .any(|root| root == path || fs::canonicalize(root).is_ok_and(|root| root == canonical))
+        {
+            return Ok(());
+        }
+        let index = self.rows.len();
+        self.rows.push(Row {
+            path,
+            depth: 0,
+            directory: true,
+            expanded: false,
+        });
+        if let Err(err) = self.toggle(index) {
+            self.rows.pop();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, path: &Path) {
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.depth == 0 && row.path == path)
+        {
+            let end = self.subtree_end(index);
+            self.rows.drain(index..end);
+        }
+    }
+
+    fn subtree_end(&self, index: usize) -> usize {
+        let depth = self.rows[index].depth;
+        index
+            + 1
+            + self.rows[index + 1..]
+                .iter()
+                .take_while(|row| row.depth > depth)
+                .count()
+    }
+
+    pub fn refresh(&mut self, moved: Option<(&Path, &Path)>, visible: usize) -> io::Result<()> {
+        let mut error = None;
+        let mut index = 0;
+        while index < self.rows.len() {
+            let end = self.subtree_end(index);
+            let rebase = |path: &Path| {
+                moved
+                    .and_then(|(old, new)| relocated_path(path, old, new))
+                    .unwrap_or_else(|| path.to_path_buf())
+            };
+            let root = rebase(&self.rows[index].path);
+            let mut expanded: std::collections::HashSet<_> = self.rows[index..end]
+                .iter()
+                .filter(|row| row.expanded)
+                .map(|row| rebase(&row.path))
+                .collect();
+            if let Some((_, new)) = moved {
+                expanded.extend(
+                    new.ancestors()
+                        .skip(1)
+                        .take_while(|path| path.starts_with(&root))
+                        .map(Path::to_path_buf),
+                );
+            }
+            let mut refreshed = match Self::open(root) {
+                Ok(tree) => tree,
+                Err(err) => {
+                    error.get_or_insert(err);
+                    index = end;
+                    continue;
+                }
+            };
+            if !expanded.contains(&refreshed.rows[0].path) {
+                refreshed.toggle(0)?;
+            }
+            let mut child = 1;
+            while child < refreshed.rows.len() {
+                let row = &refreshed.rows[child];
+                if row.directory && expanded.contains(&row.path) {
+                    if let Err(err) = refreshed.toggle(child) {
+                        error.get_or_insert(err);
+                    }
+                }
+                child += 1;
+            }
+            let len = refreshed.rows.len();
+            self.rows.splice(index..end, refreshed.rows);
+            index += len;
+        }
+        self.scroll(0.0, visible);
+        error.map_or(Ok(()), Err)
+    }
+
+    pub fn first_row(&self) -> usize {
+        self.scroll_rows as usize
+    }
+
+    pub fn scroll(&mut self, rows: f32, visible: usize) {
+        self.scroll_rows =
+            (self.scroll_rows + rows).clamp(0.0, self.rows.len().saturating_sub(visible) as f32);
+    }
+
+    pub fn toggle(&mut self, index: usize) -> io::Result<()> {
+        let row = &self.rows[index];
+        if row.expanded {
+            let end = self.subtree_end(index);
+            self.rows.drain(index + 1..end);
+            self.rows[index].expanded = false;
+            return Ok(());
+        }
+        let mut children = Vec::new();
+        for entry in fs::read_dir(&row.path)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() || kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
+                children.push(Row {
+                    path: entry.path(),
+                    depth: row.depth + 1,
+                    directory: kind.is_dir(),
+                    expanded: false,
+                });
+            }
+        }
+        children.sort_unstable_by(|a, b| {
+            b.directory
+                .cmp(&a.directory)
+                .then_with(|| a.path.file_name().cmp(&b.path.file_name()))
+        });
+        self.rows.splice(index + 1..index + 1, children);
+        self.rows[index].expanded = true;
+        Ok(())
+    }
+}
+
+pub fn scan_files(root: &Path) -> (Vec<PathBuf>, bool) {
+    scan_folders(&[root.to_path_buf()])
+}
+
+pub fn scan_folders(roots: &[PathBuf]) -> (Vec<PathBuf>, bool) {
+    const ENTRY_LIMIT: usize = 20_000;
+    let mut files = Vec::new();
+    let mut folders: Vec<_> = roots.iter().rev().cloned().collect();
+    let mut scanned = std::collections::HashSet::new();
+    let mut visited = 0;
+    'folders: while let Some(folder) = folders.pop() {
+        if !scanned.insert(folder.clone()) {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in children.flatten() {
+            if visited == ENTRY_LIMIT {
+                break 'folders;
+            }
+            visited += 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if !matches!(
+                    entry.file_name().to_str(),
+                    Some(".git" | "node_modules" | "target" | ".venv")
+                ) {
+                    folders.push(path);
+                }
+            } else if kind.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    (files, visited == ENTRY_LIMIT)
+}
+
+pub fn relocated_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    let suffix = path.strip_prefix(old).ok()?;
+    if suffix.as_os_str().is_empty() {
+        Some(new.to_path_buf())
+    } else {
+        Some(new.join(suffix))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn rename_target(path: &Path, name: &str) -> io::Result<PathBuf> {
+    use std::path::Component;
+    let mut components = Path::new(name).components();
+    if !name.trim().is_empty()
+        && !name.chars().any(char::is_control)
+        && matches!(components.next(), Some(Component::Normal(part)) if part == name)
+        && components.next().is_none()
+    {
+        return Ok(path.with_file_name(name));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Enter a single file or folder name.",
+    ))
+}
+
+pub fn move_entry(from: &Path, to: &Path) -> io::Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+        let to_wide = |path: &Path| {
+            path.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        // Both buffers are NUL-terminated and live for the duration of the call.
+        if unsafe { MoveFileW(to_wide(from).as_ptr(), to_wide(to).as_ptr()) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Moving files is unavailable on this platform.",
+        ))
+    }
+}
+
+pub fn delete_entry(path: &Path) -> io::Result<()> {
+    let is_directory = fs::symlink_metadata(path)?.is_dir();
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSFileManager, NSURL};
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::ptr::NonNull;
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        // The C string remains valid while Foundation creates the URL.
+        let url = unsafe {
+            NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+                NonNull::new(path.as_ptr().cast_mut()).unwrap(),
+                is_directory,
+                None,
+            )
+        };
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url, None)
+            .map_err(|err| io::Error::other(err.to_string()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if is_directory {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_expand_on_demand_and_collapse_their_descendants() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("src/nested"))?;
+        fs::write(root.path().join("src/nested/index.rs"), "")?;
+        fs::write(root.path().join("README.md"), "")?;
+        let mut tree = Workspace::open(root.path().to_path_buf())?;
+        assert_eq!(tree.rows.len(), 3);
+        assert!(tree.rows[1].path.ends_with("src"));
+        assert!(tree.rows[2].path.ends_with("README.md"));
+        tree.toggle(1)?;
+        tree.toggle(2)?;
+        assert!(tree.rows[3].path.ends_with("index.rs"));
+        assert_eq!(tree.rows[3].depth, 3);
+        tree.toggle(1)?;
+        assert_eq!(tree.rows.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn project_roots_survive_refresh_and_can_be_removed_independently() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::create_dir(&first)?;
+        fs::create_dir(&second)?;
+        fs::write(first.join("a.rs"), "")?;
+        fs::write(second.join("b.rs"), "")?;
+        let mut tree = Workspace::open(first.clone())?;
+        assert!(tree.add(temp.path().join("missing")).is_err());
+        tree.add(second.clone())?;
+        tree.add(second.clone())?;
+        tree.toggle(0)?;
+        tree.refresh(None, 10)?;
+        assert_eq!(
+            tree.roots().collect::<Vec<_>>(),
+            [first.as_path(), second.as_path()]
+        );
+        assert!(!tree.rows[0].expanded);
+        assert_eq!(tree.root_for(&second.join("b.rs")), Some(second.as_path()));
+        tree.remove(&second);
+        assert_eq!(tree.rows.len(), 1);
+        assert_eq!(tree.rows[0].path, first);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_keeps_moved_subtrees_expanded_and_shows_their_new_parent() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let from = root.join("src");
+        let to = root.join("dest/src");
+        fs::create_dir_all(from.join("nested"))?;
+        fs::create_dir(root.join("dest"))?;
+        fs::write(from.join("nested/file.rs"), "")?;
+        let mut tree = Workspace::open(root.to_path_buf())?;
+        tree.toggle(2)?;
+        tree.toggle(3)?;
+        move_entry(&from, &to)?;
+        tree.refresh(Some((&from, &to)), 10)?;
+        assert!(tree
+            .rows
+            .iter()
+            .any(|row| row.path == to.join("nested/file.rs")));
+        assert!(!tree.rows.iter().any(|row| row.path.starts_with(&from)));
+        Ok(())
+    }
+
+    #[test]
+    fn moves_reject_name_conflicts_without_changing_either_item() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let from = temp.path().join("original");
+        let to = temp.path().join("existing");
+        fs::write(&from, "source")?;
+        fs::write(&to, "destination")?;
+        assert_eq!(
+            move_entry(&from, &to).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_to_string(&from)?, "source");
+        assert_eq!(fs::read_to_string(&to)?, "destination");
+        assert!(rename_target(&from, "../escape").is_err());
+        assert!(rename_target(&from, "name/").is_err());
+        assert_eq!(
+            rename_target(&from, "file with spaces")?,
+            temp.path().join("file with spaces")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn renames_can_change_only_the_case_of_a_name() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let from = temp.path().join("lowercase");
+        let to = temp.path().join("Lowercase");
+        fs::write(&from, "source")?;
+        move_entry(&from, &to)?;
+        assert_eq!(
+            fs::read_dir(temp.path())?.next().unwrap()?.file_name(),
+            "Lowercase"
+        );
+        assert_eq!(fs::read_to_string(to)?, "source");
+        Ok(())
+    }
+}

@@ -1,0 +1,7 @@
+[package]
+name = "nib"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nib-ui = { path = "../nib-ui" }

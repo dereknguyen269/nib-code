@@ -1,102 +1,60 @@
 <h1><img src="packaging/NibLogo.svg" alt="Nib" width="150"></h1>
 
-A fast editor for small projects. Targets: first frame <50 ms, text-interactive <150 ms,
-keystroke→pixel <10 ms p95, 100 MB file opens <1 s with lag-free scrolling.
-See `SPIKE.md` for measurements and the renderer decision. macOS first.
+A fast text editor for small projects, built in Rust. macOS first.
 
-## Phase 0 spike (current)
+Nib combines multi-cursor editing, project search, code navigation, and a live
+Markdown preview with a GPU renderer that shapes only visible lines. It supports
+multiple project folders, tabs, and windows, with session restore and recovery
+snapshots for unsaved work.
 
-Two throwaway shells sharing the same test corpus & timing harness:
+## Build and run
 
-- `spikes/egui-spike` — eframe 0.29 + glow
-- `spikes/wgpu-spike` — winit 0.30 + wgpu 25 + glyphon 0.9 (cosmic-text 0.14), plus a
-  CPU-only `shaping-bench` binary
-
-```sh
-scripts/bench.sh            # release-build both, RUNS=10 launches each, summarize
-RUNS=20 scripts/bench.sh    # more samples
-
-# interactive (manual IME/shaping check — see SPIKE.md checklist)
-cargo run --release --manifest-path spikes/wgpu-spike/Cargo.toml
-cargo run --release --manifest-path spikes/egui-spike/Cargo.toml
-```
-
-Bench mode: set `NIB_BENCH_FRAMES=3` and the app prints one JSON line
-`{renderer, first_frame_ms, interactive_ms, frame_times_ms}` and exits.
-Stage timings are printed to stderr both modes.
-
-## Phase 1: nib-core (done)
-
-`nib-core/` — UI-free editor core: ropey buffer + incrementally maintained line
-index (LF/CRLF/CR, byte-identical round-trip), grapheme-aware multi-cursor
-selections, branching undo tree, plus a proptest suite that checks random edit
-sequences against a naive model after every step.
+Install a Rust toolchain with Cargo. On macOS, building also requires the Xcode
+Command Line Tools (`xcode-select --install`). Run these commands from the
+repository root:
 
 ```sh
-cargo test -p nib-core                                        # unit + property tests
-cargo run --release -p nib-core --example perf                # 100 MB buffer smoke bench
+# Open the sample file
+cargo run --release -p nib -- results/sample.txt
+
+# Open a project folder
+cargo run --release -p nib -- path/to/project
+
+# Resume the last session
+cargo run --release -p nib
+
+# Build the standalone binary
+cargo build --release -p nib
+./target/release/nib --help
 ```
 
-100 MB smoke (`results/core-perf.log`): load 63 ms, insert-at-EOF 0.001 ms/op,
-replace+undo at middle 0.3 ms/op.
+The CLI accepts one optional file or folder path: `nib [FILE|FOLDER]`.
 
-## Phase 2: editor window (done, IME gate pending manual check)
-
-`nib-ui/` + `nib` binary: winit + wgpu + glyphon/cosmic-text, per-line shaping
-cache driven by `nib-core` dirty-line signals, embedded Inter and JetBrains Mono,
-mouse/keyboard/wheel input, native open/save dialogs. See `PHASE2.md` for
-measurements and the manual IME/visual checklist.
-
-```sh
-cargo run --release -p nib -- path/to/file
-scripts/bench-nib.sh results/sample.txt    # launch timings, 10 runs
-```
-
-Controls: File menu → New File / Open File / Open Folder · ⌘N new ·
-⌘S save · ⌘O open · ⌘Z / ⇧⌘Z undo/redo · ⌘A select all ·
-arrows/Home/End (⇧ extends, ⌘←/→ jump line start/end) · click-drag select ·
-wheel scroll. Phase 3A editing: ⌘D select-next occurrence · ⌘K skip ·
-⌘⇧D select all occurrences · ⌘↑/⌘↓ add cursor above/below · ⌥↑/⌥↓ move
-lines · ⌥⇧↑/⌥⇧↓ duplicate lines · ⌘⇧K delete lines · ⌘J join lines ·
-⌘U / ⌘⇧U case · ⌥⇧←/→ shrink/expand selection · ⌥-click toggle caret ·
-⌘-drag or ⌥-drag column select. Phase 3B find: ⌘F find · ⌘⌥F replace · ⌘G / ⌘⇧G
-next/prev · ⌘↩ replace one · ⌘⌥↩ replace all · ⌘⌥C/W/R/P case/whole-word/
-regex/preserve-case · ⌘L go to line (`12` or `12:5`). Matching is per line
-(no cross-line regex), and replace-all is capped at 100k stored matches.
-
-```sh
-NIB_FIND=quick NIB_BENCH_FRAMES=700 ./target/release/nib results/big.txt
-# -> {"find_total":…,"find_done":…}; NIB_PERF=1 logs each 3 ms scan slice
-```
-
-## macOS app: copy or install
+## macOS app
 
 ```sh
 scripts/bundle-app.sh              # dist/Nib.app (ad-hoc signed, ready to copy)
-scripts/bundle-app.sh --install    # ...and install into /Applications
+scripts/bundle-app.sh --install    # install into /Applications (or ~/Applications)
 scripts/bundle-app.sh --dmg        # ...and build dist/Nib-0.1.0.dmg
 scripts/bundle-app.sh --universal  # arm64 + x86_64 (both rustup targets needed)
 scripts/bundle-app.sh --no-build   # reuse target/release/nib
 ```
 
-Drag `dist/Nib.app` to Applications (or `open dist/Nib-0.1.0.dmg` and drag), then
-double-click. The bundle declares text/source document types, so these all work:
+Drag `dist/Nib.app` to Applications, or open the generated DMG and drag the app
+from there. The bundle declares text/source document types and supports:
 
-- Finder → **Open With → Nib**, double-click a .txt, or drag a file onto the icon
+- Finder → **Open With → Nib**, or drag a file onto the app icon
 - drag a file from Finder onto the open editor window
 - `open -a /Applications/Nib.app notes.txt` from a terminal
 
-The app is ad-hoc signed (`codesign --sign -`), not notarized: locally built and
-copied bundles launch fine; if you transfer the `.app`/`.dmg` through a download,
-strip the quarantine flag first (`xattr -dr com.apple.quarantine Nib.app`).
+The bundle is ad-hoc signed (`codesign --sign -`) and is not notarized.
+Packaging requires macOS. A universal build requires both the
+`aarch64-apple-darwin` and `x86_64-apple-darwin` Rust targets.
 
 The app icon source is [AppIcon.svg](packaging/AppIcon.svg). Run
 `scripts/make-icon.sh` to regenerate `packaging/AppIcon.icns`. Bundling
 generates it automatically if it is missing. The matching wordmark is
 [NibLogo.svg](packaging/NibLogo.svg).
-
-Finder open events are handled by a runtime subclass of winit's
-`NSApplication` delegate — see the comment at the top of `nib-ui/src/macos_open.rs`.
 
 ## Browse a workspace
 
@@ -141,9 +99,8 @@ or the file's parent directory. Use **View → Toggle Terminal Panel** to show o
 hide the launcher. It starts closed and collapses automatically when the editor runs low on vertical space.
 
 **View → Switch Color Theme** toggles between dark and light and remembers the choice.
-Click the line and column
-in the status bar to jump to a line. The Find bar provides clickable match navigation,
-search options, and replace controls alongside the keyboard shortcuts.
+The Find bar provides clickable match navigation, search options, and replace
+controls alongside the keyboard shortcuts.
 
 ## Read and navigate code
 
@@ -175,8 +132,40 @@ and reflect unsaved edits in open files. Use **↑/↓** and **Enter** or click
 a result to jump to it. The search recognizes common declarations and skips
 source files over 2 MiB.
 
+## Edit and find text
 
-Use **Option-click** (**Alt-click** elsewhere) to add or remove a caret.
+Shortcuts below use macOS notation: **⌘** Command, **⌥** Option, and **⇧** Shift.
+Use **Ctrl** in place of **⌘**, and **Alt** in place of **⌥**, on other platforms.
+**Ctrl+Tab** uses Control on every platform.
+
+| Action | Shortcut |
+| --- | --- |
+| New file / open file / save | ⌘N / ⌘O / ⌘S |
+| Undo / redo | ⌘Z / ⇧⌘Z |
+| Select all | ⌘A |
+| Select next occurrence / skip occurrence | ⌘D / ⌘K |
+| Select all occurrences | ⇧⌘D |
+| Add cursor above / below | ⌘↑ / ⌘↓ |
+| Move lines up / down | ⌥↑ / ⌥↓ |
+| Duplicate lines up / down | ⌥⇧↑ / ⌥⇧↓ |
+| Delete lines / join lines | ⇧⌘K / ⌘J |
+| Uppercase / lowercase selection | ⌘U / ⇧⌘U |
+| Shrink / expand selection | ⌥⇧← / ⌥⇧→ |
+| Find / replace | ⌘F / ⌘⌥F |
+| Next / previous match | ⌘G / ⇧⌘G |
+| Replace one / replace all (in Find) | ⌘Enter / ⌘⌥Enter |
+| Toggle case / whole word / regex / preserve case (in Find) | ⌘⌥C / ⌘⌥W / ⌘⌥R / ⌘⌥P |
+| Go to line or `line:column` | ⌘L |
+
+Use **Option-click** to add or remove a caret, or **Option-drag** to select a
+column. Click and drag to select text; **Shift** extends keyboard selections.
+**Home/End** and **⌘←/⌘→** move to the start or end of a line.
+
+Find scans incrementally while you type. Matching is per line, so regular
+expressions cannot span newlines. Replace-all is disabled when results exceed
+the 100,000 stored-match limit; replacing more than 10,000 matches requires a
+second press to confirm. Each replace-all or multi-cursor edit is one undo
+operation.
 
 ## Work in tabs
 
@@ -199,7 +188,8 @@ or press **⌘Shift+M**. The HTML preview opens beside the source in the same wi
 as you edit, including unsaved changes. It follows the active Markdown tab and
 renders tables, task lists, code blocks, and images. Preview supports Markdown
 files up to 2 MiB. Drag the divider between source and preview to resize the
-panes. Use the preview’s **×** button or the same shortcut to close it.
+panes. Use the preview’s **×** button or the same shortcut to close it. Rendering
+uses the system `libcmark-gfm` library and WebKit.
 
 Use **View → Increase Editor Text Size**, **Decrease Editor Text Size**, or
 **Reset Editor Text Size**. The shortcuts are **⌘=**, **⌘-**, and **⌘0**
@@ -218,9 +208,61 @@ last active file if it still exists.
 
 If the app closes unexpectedly, Nib offers to reopen recovered untitled drafts
 at launch. For a saved file with recovery data, reopen that file to recover its
-unsaved changes.
+unsaved changes. Recovery snapshots cover modified buffers up to 20 MiB and
+are written after a one-second idle interval.
 
-## Next
+Nib detects external file changes when the window regains focus. Clean buffers
+reload from disk; modified buffers require an explicit choice before overwrite.
+Binary files and files with invalid UTF-8 open as read-only placeholders.
 
-The Phase 3 roadmap is tracked in `PHASE3.md`. The manual IME check is still pending.
-# nib-code
+## Development
+
+| Path | Purpose |
+| --- | --- |
+| `nib/src/main.rs` | CLI entry point |
+| `nib-core/` | UI-independent rope buffer, selections, search, and branching undo history |
+| `nib-ui/` | Rendering, input, workspace behavior, and embedded fonts |
+| `scripts/` | Benchmarks and macOS packaging |
+| `packaging/` | App icon, wordmark, and bundle metadata |
+| `results/` | Benchmark inputs and recorded measurements |
+| `spikes/` | Renderer experiments, built separately from the main workspace |
+
+```sh
+cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets
+
+# Core-only tests and a 100 MB buffer smoke benchmark
+cargo test -p nib-core
+cargo run --release -p nib-core --example perf
+```
+
+For rendering or input changes, follow the manual visual and IME checklist in
+[PHASE2.md](PHASE2.md). Vietnamese Telex/VNI composition and the remaining manual
+checks are still pending verification. The roadmap and implementation reports
+are in [PHASE3.md](PHASE3.md); the original renderer comparison is in
+[SPIKE.md](SPIKE.md).
+
+## Performance
+
+The targets are a first frame under 50 ms, text ready under 150 ms, keystroke to
+pixel under 10 ms at p95, and a 100 MB file open under one second. These are goals,
+not guarantees. The recorded Phase 2 run measured a 68 ms median first frame
+and 80 ms text-ready time for a small file; the first-frame target was not met.
+See [PHASE2.md](PHASE2.md) and [PHASE3.md](PHASE3.md) for hardware context,
+subsequent measurements, and limitations of the timing harness.
+
+```sh
+# Launch benchmark: release build, 10 runs (requires Python 3 and a GUI session)
+scripts/bench-nib.sh results/sample.txt
+RUNS=20 scripts/bench-nib.sh results/sample.txt
+
+# Log input-to-present timings while editing
+NIB_PERF=1 cargo run --release -p nib -- results/sample.txt
+
+# Compare the original renderer experiments
+scripts/bench.sh
+```
+
+`NIB_BENCH_FRAMES=3` makes the app emit a JSON timing record and exit after three
+frames. `NIB_FIND=quick` opens Find with a query for scan benchmarks.

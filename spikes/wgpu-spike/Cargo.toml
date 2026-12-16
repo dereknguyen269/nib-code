@@ -1,0 +1,15 @@
+[package]
+name = "wgpu-spike"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+winit = "0.30"
+wgpu = "25"
+glyphon = "0.9"
+cosmic-text = "0.13"
+pollster = "0.3"
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 308aaddd9bcc5dfb02a5ff39e609c0d2988bab87e4993d18aa4665fd50346531 # shrinks to initial = [], ops = [Insert("\n"), Insert("hello"), Insert("hello"), Insert("x"), Insert("x"), Insert("x"), Insert("x"), Insert("x"), Insert("x"), Insert("x"), Insert("x"), Insert("x"), Insert("hello"), Insert("x"), DeleteBackward, MoveDown(false), Insert(""), MoveUp(false), MoveDown(false)]
+cc d4a6218fa878307a68599a4ef77980545069a956e70a0697dc44d51918e8e531 # shrinks to initial = ["\n", "a", "a", "a", "a", "xy", "xy", "a", "a"], ops = [SetSelection(751, 356), Insert("\n"), Insert("x"), DeleteBackward, Insert("\n"), MoveRight(false), Insert("x"), MoveLeft(false), MoveRight(true), MoveLeft(false), Insert("x"), Insert("\n"), MoveUp(true), Insert("x"), Insert("a b\nzz"), Insert("hello"), DeleteSelection, DeleteSelection, DeleteBackward, Insert("hello"), Insert("x"), MoveLeft(true), Insert("a b\nzz"), SetSelection(0, 160), MoveRight(false), MoveDown(false), MoveDown(false), Insert(""), MoveUp(false)]

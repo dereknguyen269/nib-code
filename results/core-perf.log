@@ -1,0 +1,7 @@
+generated 104857620 bytes, 1807890 lines
+Buffer::from_str 100MB                        63.411 ms
+len_lines=1807891
+insert_char at EOF (avg 100)                   0.001 ms/op
+replace+undo at middle (avg 20)                0.296 ms/op
+next_grapheme_boundary middle (avg)            0.001 ms/op
+{"bytes":104857620,"lines":1807891,"load_ms":63.411,"eof_insert_ms":0.001,"mid_replace_undo_ms":0.296,"grapheme_next_ms":0.001}

@@ -1,0 +1,12 @@
+font_load: 71.213 ms
+sample (4 lines):
+  glyphs=165 (2.625 ms)
+1k lines:
+  glyphs=49250 (188.958 ms)
+10k lines:
+  glyphs=492500 (1803.270 ms)
+10k lines (2nd run, warm font cache):
+  glyphs=492500 (1802.233 ms)
+10k lines, viewport-only at line 5000:
+  glyphs=2312 (18.940 ms)
+per-line reshape (warm, avg of 200): 0.141 ms/line
