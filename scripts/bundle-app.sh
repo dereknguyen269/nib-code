@@ -35,6 +35,19 @@ done
 
 [ "$(uname -s)" = "Darwin" ] || { echo "bundling requires macOS" >&2; exit 1; }
 
+SPARKLE_DIR="${NIB_SPARKLE_DIR:-}"
+UPDATE_FEED="${NIB_UPDATE_FEED_URL:-}"
+UPDATE_KEY="${NIB_UPDATE_PUBLIC_KEY:-}"
+if [[ -n "$SPARKLE_DIR$UPDATE_FEED$UPDATE_KEY" ]]; then
+  if [[ ! -f "$SPARKLE_DIR/Sparkle.framework/Sparkle" ||
+        ! -f "$SPARKLE_DIR/LICENSE" ||
+        ! "$UPDATE_FEED" =~ ^https://[^/[:space:]]+/(.+/)?appcast\.xml$ ||
+        ! "$UPDATE_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+    echo "Set NIB_SPARKLE_DIR to an extracted Sparkle distribution, NIB_UPDATE_FEED_URL to its public HTTPS appcast.xml URL, and NIB_UPDATE_PUBLIC_KEY to its EdDSA public key." >&2
+    exit 2
+  fi
+fi
+
 VERSION="$(awk -F'"' '/^version *=/{print $2; exit}' nib/Cargo.toml)"
 [ -n "$VERSION" ] || { echo "could not read version from nib/Cargo.toml" >&2; exit 1; }
 
@@ -79,9 +92,21 @@ if [ -f packaging/AppIcon.icns ]; then
   cp packaging/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 fi
 
+if [[ -n "$SPARKLE_DIR" ]]; then
+  mkdir -p "$APP/Contents/Frameworks"
+  ditto "$SPARKLE_DIR/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+  cp "$SPARKLE_DIR/LICENSE" "$APP/Contents/Resources/Sparkle-LICENSE"
+  plist="$APP/Contents/Info.plist"
+  plutil -insert SUFeedURL -string "$UPDATE_FEED" "$plist"
+  plutil -insert SUPublicEDKey -string "$UPDATE_KEY" "$plist"
+  plutil -insert SUVerifyUpdateBeforeExtraction -bool YES "$plist"
+  plutil -insert SURequireSignedFeed -bool YES "$plist"
+  plutil -insert SUEnableAutomaticChecks -bool NO "$plist"
+fi
+
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 codesign --force --sign - --timestamp=none "$APP" >/dev/null 2>&1
-codesign --verify --strict "$APP"
+codesign --verify --deep --strict "$APP"
 
 echo "bundle: $APP (version $VERSION, $(du -sh "$APP" | cut -f1))"
 
@@ -90,7 +115,7 @@ if [ "$DMG" = 1 ]; then
   dmg="$DIST/$APP_NAME-$VERSION.dmg"
   stage="$(mktemp -d)"
   trap 'rm -rf "$stage"' EXIT
-  cp -R "$APP" "$stage/"
+  ditto "$APP" "$stage/$APP_NAME.app"
   ln -s /Applications "$stage/Applications"
   rm -f "$dmg"
   hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$stage" \
@@ -108,7 +133,7 @@ if [ "$INSTALL" = 1 ]; then
     DEST="$HOME/Applications/$APP_NAME.app"
   fi
   rm -rf "$DEST"
-  cp -R "$APP" "$DEST"
+  ditto "$APP" "$DEST"
   echo "installed: $DEST"
   echo "launch:    open -a \"$DEST\""
 fi

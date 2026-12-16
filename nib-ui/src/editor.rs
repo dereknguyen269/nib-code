@@ -3496,6 +3496,8 @@ impl ApplicationHandler<Wake> for App {
 
         match self.create_editor(event_loop, file, folders) {
             Ok(mut editor) => {
+                #[cfg(target_os = "macos")]
+                crate::macos_update::install();
                 if restore_untitled {
                     editor.offer_untitled_recovery();
                 }
