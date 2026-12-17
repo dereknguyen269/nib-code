@@ -143,7 +143,8 @@ with unsaved changes, those changes stay open in an untitled tab.
 Click **Search files and commands** or press **⌘P** (**Ctrl+P** on other platforms) to search
 the current window’s projects by filename, relative path, or an abbreviation. Use **↑/↓** and
 **Enter** to open a result. Quick open searches recent files when there is no
-workspace. Workspace search skips `.git`, `node_modules`, `target`, and `.venv`.
+workspace. Workspace search skips `.git`, `node_modules`, `target`, `.venv`, and
+common generated/cache folders such as `tmp`, `log`, `vendor`, `dist`, and `build`.
 
 Press **⌘Shift+F** (**Ctrl+Shift+F** elsewhere), or choose **File → Find in Project…**,
 to search text across every project in the window. Type a keyword, use **↑/↓**
@@ -168,10 +169,11 @@ Press **Ctrl+`** or choose **View → Toggle Terminal Panel** to open the built-
 terminal. It runs your login shell in the active project folder (or the current
 file's parent directory), with ANSI colors, tab completion, command history,
 Ctrl+C, and 5,000 lines of scrollback. Click the terminal to focus it; click the
-editor to return to editing. Drag the panel's top edge to resize it and scroll
-with the mouse wheel or Shift+PageUp/PageDown. Typing returns to the live prompt.
-Use **⌘V** to paste (**Ctrl+Shift+V** elsewhere); **Copy** or **⌘C**
-(**Ctrl+Shift+C** elsewhere) copies the visible terminal output.
+editor to return to editing. Drag across terminal text to select it and use
+**Copy** or **⌘C** (**Ctrl+Shift+C** elsewhere) to copy the selection; with no
+selection it copies the visible terminal output. Drag the panel's top edge to
+resize it and scroll with the mouse wheel or Shift+PageUp/PageDown. Typing
+returns to the live prompt. Use **⌘V** to paste (**Ctrl+Shift+V** elsewhere).
 
 Click **+ New**, press **Ctrl+Shift+`**, or choose **View → New Terminal** to start
 another shell in the current project folder. Switch with the terminal tabs or

@@ -11,6 +11,8 @@ use std::sync::{
 };
 
 const RESULT_LIMIT: usize = 8;
+const TEXT_MATCH_LIMIT: usize = 1000;
+const TEXT_BYTE_LIMIT: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -371,8 +373,17 @@ fn scan_text(
     query: &str,
     cancelled: impl Fn() -> bool,
 ) -> (Vec<SearchResult>, bool) {
-    const MATCH_LIMIT: usize = 1000;
-    const BYTE_LIMIT: usize = 128 * 1024 * 1024;
+    scan_text_within(roots, paths, open, query, TEXT_BYTE_LIMIT, cancelled)
+}
+
+fn scan_text_within(
+    roots: &[PathBuf],
+    paths: &[PathBuf],
+    open: &HashMap<PathBuf, Option<String>>,
+    query: &str,
+    byte_limit: usize,
+    cancelled: impl Fn() -> bool,
+) -> (Vec<SearchResult>, bool) {
     let mut results = Vec::new();
     if query.is_empty() {
         return (results, false);
@@ -389,18 +400,6 @@ fn scan_text(
         if cancelled() {
             break;
         }
-        let size = if let Some(source) = open.get(path) {
-            source.as_ref().map_or(0, String::len)
-        } else {
-            std::fs::metadata(path).map_or(0, |meta| meta.len().min(usize::MAX as u64) as usize)
-        };
-        if size > definition::MAX_SOURCE_BYTES {
-            continue;
-        }
-        bytes += size;
-        if bytes > BYTE_LIMIT {
-            return (results, true);
-        }
         let loaded;
         let source = if let Some(source) = open.get(path) {
             source.as_deref()
@@ -409,9 +408,17 @@ fn scan_text(
             loaded.as_deref()
         };
         let Some(source) = source else { continue };
-        if source.len() > definition::MAX_SOURCE_BYTES || source.contains('\0') {
-            limited |= source.len() > definition::MAX_SOURCE_BYTES;
+        if source.len() > definition::MAX_SOURCE_BYTES {
+            limited = true;
             continue;
+        }
+        if source.contains('\0') {
+            continue;
+        }
+        // Binary, oversized, and unreadable files do not consume the text budget.
+        bytes += source.len();
+        if bytes > byte_limit {
+            return (results, true);
         }
         let label = Entry::new(path, roots, None).result.label;
         let mut offset = 0;
@@ -432,7 +439,7 @@ fn scan_text(
                 if cancelled() {
                     return (results, limited);
                 }
-                if results.len() == MATCH_LIMIT {
+                if results.len() == TEXT_MATCH_LIMIT {
                     return (results, true);
                 }
                 let column = line[..found.start()].chars().count() + 1;
@@ -556,7 +563,10 @@ mod tests {
         let edited = first.join("edited.txt");
         std::fs::write(&edited, "old text")?;
         std::fs::write(second.join("other.txt"), "a+b\n")?;
-        std::fs::write(second.join("target/generated.txt"), "a+b")?;
+        for dir in ["target", "tmp/cache", "log", "vendor/bundle"] {
+            std::fs::create_dir_all(second.join(dir))?;
+            std::fs::write(second.join(dir).join("generated.txt"), "a+b")?;
+        }
         std::fs::write(first.join("binary"), "a+b\0")?;
         std::fs::write(first.join("invalid"), b"a+b\xff")?;
         let source = "đầu\r\né A+B\rlast a+b";
@@ -604,6 +614,21 @@ mod tests {
         picker.filter();
         assert!(picker.results.is_empty());
         assert!(picker.empty_label().starts_with("Type a keyword"));
+    }
+
+    #[test]
+    fn binary_files_do_not_consume_the_text_scan_budget() {
+        let binary = PathBuf::from("/binary.bin");
+        let source = PathBuf::from("/source.txt");
+        let paths = vec![binary.clone(), source.clone()];
+        let open = HashMap::from([
+            (binary, Some("\0\0\0\0\0\0".to_owned())),
+            (source.clone(), Some("needle".to_owned())),
+        ]);
+        let (results, limited) = scan_text_within(&[], &paths, &open, "needle", 6, || false);
+        assert!(!limited);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, source);
     }
 
     #[test]

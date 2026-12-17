@@ -1440,6 +1440,7 @@ impl Editor {
         }
         if self.in_code_view(pos) {
             self.terminal.focused = false;
+            self.terminal.clear_selection();
             self.preedit.clear();
         }
         if self.click_welcome(x, y) {
@@ -2550,6 +2551,7 @@ impl Editor {
             }
             WindowEvent::Focused(false) => {
                 self.terminal.drag = None;
+                self.terminal.finish_selection();
                 #[cfg(target_os = "macos")]
                 if let Some(preview) = &mut self.markdown_preview {
                     preview.drag_offset = None;
@@ -2587,6 +2589,9 @@ impl Editor {
                     self.window.request_redraw();
                     return;
                 }
+                if self.drag_terminal_selection(position) {
+                    return;
+                }
                 if let Some(offset) = self.sidebar_drag {
                     self.resize_sidebar(position.x as f32, offset);
                     return;
@@ -2611,6 +2616,9 @@ impl Editor {
                     && position.y as f32 >= self.renderer.height as f32 - STATUS_H * self.scale()
                     && self.status_position.contains(&(position.x as f32));
                 let in_text = !has_menu && self.in_code_view(position);
+                let in_terminal_text = !has_menu
+                    && !self.over_terminal_control(position)
+                    && self.in_terminal_text(position);
                 let find_control = (!has_menu && position.y as f32 >= self.editor_bottom())
                     .then(|| self.find_control_at(position.x as f32, position.y as f32))
                     .flatten();
@@ -2631,7 +2639,7 @@ impl Editor {
                     || (!has_menu && self.over_terminal_control(position))
                 {
                     CursorIcon::Pointer
-                } else if in_text {
+                } else if in_text || in_terminal_text {
                     CursorIcon::Text
                 } else {
                     CursorIcon::Default
@@ -2770,6 +2778,7 @@ impl Editor {
                 }
                 ElementState::Released => {
                     self.terminal.drag = None;
+                    self.terminal.finish_selection();
                     #[cfg(target_os = "macos")]
                     if let Some(preview) = &mut self.markdown_preview {
                         preview.drag_offset = None;

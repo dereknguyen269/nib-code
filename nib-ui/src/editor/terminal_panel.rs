@@ -20,6 +20,35 @@ pub(super) struct TerminalPanel {
     buffers: Vec<CbBuffer>,
     preedit: Option<CbBuffer>,
     layout: (u16, u16, f32),
+    selection: Option<TerminalSelection>,
+    selecting: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct CellPos {
+    pub row: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TerminalSelection {
+    pub anchor: CellPos,
+    pub head: CellPos,
+}
+
+impl TerminalSelection {
+    fn ordered(self) -> (CellPos, CellPos) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    fn contains(self, row: usize, col: usize) -> bool {
+        let (start, end) = self.ordered();
+        (start.row, start.col) <= (row, col) && (row, col) <= (end.row, end.col)
+    }
 }
 
 struct TerminalTab {
@@ -66,6 +95,45 @@ impl TerminalPanel {
         self.snapshot = None;
         self.preedit = None;
         self.buffers.clear();
+        self.selection = None;
+        self.selecting = false;
+    }
+
+    pub(super) fn begin_selection(&mut self, cell: CellPos) {
+        self.selection = Some(TerminalSelection {
+            anchor: cell,
+            head: cell,
+        });
+        self.selecting = true;
+    }
+
+    pub(super) fn update_selection(&mut self, cell: CellPos) {
+        if self.selecting {
+            if let Some(selection) = &mut self.selection {
+                selection.head = cell;
+            }
+        }
+    }
+
+    pub(super) fn finish_selection(&mut self) {
+        if self.selecting {
+            self.selecting = false;
+            if self
+                .selection
+                .is_some_and(|selection| selection.anchor == selection.head)
+            {
+                self.selection = None;
+            }
+        }
+    }
+
+    pub(super) fn selecting(&self) -> bool {
+        self.selecting
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selecting = false;
     }
 
     fn push(&mut self) {
@@ -115,6 +183,8 @@ impl Default for TerminalPanel {
             buffers: Vec::new(),
             preedit: None,
             layout: (0, 0, 0.0),
+            selection: None,
+            selecting: false,
         }
     }
 }
@@ -130,6 +200,65 @@ impl Editor {
                 height,
             )
         })
+    }
+
+    fn terminal_cell_at(&self, pos: PhysicalPosition<f64>) -> Option<CellPos> {
+        let body = self.terminal_body()?;
+        let cells = &self.terminal.snapshot.as_ref()?.cells;
+        let rows = cells.len();
+        let cols = cells.first().map_or(0, Vec::len);
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let s = self.scale();
+        let mut col = ((pos.x as f32 - body.x) / (CELL_WIDTH * s))
+            .floor()
+            .clamp(0.0, (cols - 1) as f32) as usize;
+        let row = ((pos.y as f32 - body.y) / (ROW_HEIGHT * s))
+            .floor()
+            .clamp(0.0, (rows - 1) as f32) as usize;
+        if col > 0 && cells[row][col].is_wide_continuation() {
+            col -= 1;
+        }
+        Some(CellPos { row, col })
+    }
+
+    pub(super) fn in_terminal_text(&self, pos: PhysicalPosition<f64>) -> bool {
+        let Some(body) = self.terminal_body() else {
+            return false;
+        };
+        body.contains(pos.x as f32, pos.y as f32)
+            && self
+                .terminal
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.cells.is_empty() && !snapshot.cells[0].is_empty())
+    }
+
+    pub(super) fn start_terminal_selection(&mut self, pos: PhysicalPosition<f64>) -> bool {
+        let Some(cell) = self.terminal_cell_at(pos) else {
+            return false;
+        };
+        self.terminal.begin_selection(cell);
+        self.window.request_redraw();
+        true
+    }
+
+    pub(super) fn drag_terminal_selection(&mut self, pos: PhysicalPosition<f64>) -> bool {
+        if !self.terminal.selecting() {
+            return false;
+        }
+        if let Some(cell) = self.terminal_cell_at(pos) {
+            self.terminal.update_selection(cell);
+            self.window.request_redraw();
+        }
+        true
+    }
+
+    pub(super) fn terminal_selection_text(&self) -> Option<String> {
+        let selection = self.terminal.selection?;
+        let snapshot = self.terminal.snapshot.as_ref()?;
+        Some(selected_text(&snapshot.cells, selection))
     }
 
     pub(super) fn terminal_body(&self) -> Option<Bounds> {
@@ -168,6 +297,7 @@ impl Editor {
     }
 
     pub(super) fn scroll_terminal(&mut self, delta: f32) {
+        self.terminal.clear_selection();
         let scale = self.scale();
         let Some(tab) = self.terminal.current_mut() else {
             return;
@@ -195,6 +325,9 @@ impl Editor {
     pub(super) fn toggle_terminal(&mut self) {
         self.terminal_open = !self.terminal_open;
         self.terminal.focused = self.terminal_open;
+        if !self.terminal_open {
+            self.terminal.clear_selection();
+        }
         self.preedit.clear();
         if self.terminal_open {
             self.close_menus();
@@ -382,23 +515,32 @@ impl Editor {
                 );
             }
         }
+        if self.in_terminal_text(pos) {
+            self.start_terminal_selection(pos);
+        }
         self.window.request_redraw();
         true
     }
 
     fn copy_terminal(&mut self) {
-        if let Some(session) = self.terminal.session() {
-            let text = session.snapshot().contents;
-            if let Err(error) = self
-                .clipboard()
-                .and_then(|clipboard| clipboard.set_text(text))
-            {
-                self.clipboard_error(error);
-            }
+        let text = self.terminal_selection_text().or_else(|| {
+            self.terminal
+                .session()
+                .map(|session| session.snapshot().contents)
+        });
+        let Some(text) = text else {
+            return;
+        };
+        if let Err(error) = self
+            .clipboard()
+            .and_then(|clipboard| clipboard.set_text(text))
+        {
+            self.clipboard_error(error);
         }
     }
 
     pub(super) fn write_terminal(&mut self, bytes: Vec<u8>) {
+        self.terminal.clear_selection();
         if let Some(session) = self.terminal.session() {
             if let Err(error) = session.write(bytes) {
                 self.terminal.current_mut().unwrap().error = Some(error);
@@ -657,6 +799,7 @@ impl Editor {
         }
         let body = self.terminal_body().unwrap();
         if let Some(snapshot) = &self.terminal.snapshot {
+            let selection = self.terminal.selection;
             for (row, cells) in snapshot.cells.iter().enumerate() {
                 for (col, cell) in cells.iter().enumerate() {
                     let (_, bg) = cell_colors(cell);
@@ -664,6 +807,15 @@ impl Editor {
                     let y = body.y + row as f32 * ROW_HEIGHT * s;
                     if bg != terminal_background() {
                         rects.push(Rect::new(x, y, CELL_WIDTH * s, ROW_HEIGHT * s, bg));
+                    }
+                    let selected = selection.is_some_and(|selection| {
+                        selection.contains(row, col)
+                            || (cell.is_wide_continuation()
+                                && col > 0
+                                && selection.contains(row, col - 1))
+                    });
+                    if selected {
+                        rects.push(Rect::new(x, y, CELL_WIDTH * s, ROW_HEIGHT * s, p.selection));
                     }
                     if cell.underline() {
                         rects.push(Rect::new(
@@ -862,6 +1014,45 @@ impl TerminalPanel {
     }
 }
 
+fn selected_text(cells: &[Vec<vt100::Cell>], selection: TerminalSelection) -> String {
+    let (start, end) = selection.ordered();
+    let mut lines = Vec::new();
+    for row in start.row..=end.row {
+        let Some(row_cells) = cells.get(row) else {
+            continue;
+        };
+        if row_cells.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let first = if row == start.row {
+            start.col.min(row_cells.len() - 1)
+        } else {
+            0
+        };
+        let last = if row == end.row {
+            end.col.min(row_cells.len() - 1)
+        } else {
+            row_cells.len() - 1
+        };
+        let mut line = String::new();
+        if first <= last {
+            for cell in &row_cells[first..=last] {
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                if cell.has_contents() {
+                    line.push_str(cell.contents());
+                } else {
+                    line.push(' ');
+                }
+            }
+        }
+        lines.push(line.trim_end_matches(' ').to_owned());
+    }
+    lines.join("\n")
+}
+
 fn terminal_background() -> [f32; 4] {
     color_fill(Color::rgb(22, 24, 29))
 }
@@ -929,6 +1120,58 @@ fn cell_colors(cell: &vt100::Cell) -> (Color, [f32; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn screen_cells(parser: &mut vt100::Parser) -> Vec<Vec<vt100::Cell>> {
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        (0..rows)
+            .map(|row| {
+                (0..cols)
+                    .filter_map(|col| screen.cell(row, col).cloned())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn terminal_selection_copies_rows_and_handles_wide_cells() {
+        let mut parser = vt100::Parser::new(4, 16, 0);
+        parser.process("hello world\r\nsecond line\r\nđi tiếng".as_bytes());
+        let cells = screen_cells(&mut parser);
+        let selection = TerminalSelection {
+            anchor: CellPos { row: 0, col: 6 },
+            head: CellPos { row: 1, col: 5 },
+        };
+        assert_eq!(selected_text(&cells, selection), "world\nsecond");
+        let reversed = TerminalSelection {
+            anchor: selection.head,
+            head: selection.anchor,
+        };
+        assert_eq!(selected_text(&cells, reversed), "world\nsecond");
+        let wide = TerminalSelection {
+            anchor: CellPos { row: 2, col: 0 },
+            head: CellPos { row: 2, col: 7 },
+        };
+        assert_eq!(selected_text(&cells, wide), "đi tiếng");
+    }
+
+    #[test]
+    fn terminal_selection_drag_survives_motion_and_clears_single_clicks() {
+        let mut panel = TerminalPanel::default();
+        panel.begin_selection(CellPos { row: 0, col: 1 });
+        panel.update_selection(CellPos { row: 0, col: 3 });
+        assert!(panel.selecting());
+        assert_eq!(
+            panel.selection.unwrap().ordered(),
+            (CellPos { row: 0, col: 1 }, CellPos { row: 0, col: 3 })
+        );
+        panel.finish_selection();
+        assert!(!panel.selecting());
+        assert!(panel.selection.is_some());
+        panel.begin_selection(CellPos { row: 1, col: 2 });
+        panel.finish_selection();
+        assert!(panel.selection.is_none());
+    }
 
     #[test]
     fn switching_terminals_preserves_their_errors_and_scroll_state() {

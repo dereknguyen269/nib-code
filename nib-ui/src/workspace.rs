@@ -174,6 +174,51 @@ impl Workspace {
     }
 }
 
+fn ignored_directory(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".svn"
+            | ".hg"
+            | "node_modules"
+            | "bower_components"
+            | "target"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".mypy_cache"
+            | ".pytest_cache"
+            | ".ruff_cache"
+            | ".tox"
+            | "tmp"
+            | "temp"
+            | "log"
+            | "logs"
+            | "vendor"
+            | "dist"
+            | "build"
+            | "out"
+            | "coverage"
+            | ".nyc_output"
+            | ".cache"
+            | ".next"
+            | ".nuxt"
+            | ".svelte-kit"
+            | ".angular"
+            | ".parcel-cache"
+            | ".turbo"
+            | ".gradle"
+            | ".idea"
+            | ".vscode"
+            | ".bundle"
+            | ".ruby-lsp"
+            | ".terraform"
+            | "Pods"
+            | "DerivedData"
+            | "storage"
+    )
+}
+
 pub fn scan_files(root: &Path) -> (Vec<PathBuf>, bool) {
     scan_folders(&[root.to_path_buf()])
 }
@@ -181,10 +226,10 @@ pub fn scan_files(root: &Path) -> (Vec<PathBuf>, bool) {
 pub fn scan_folders(roots: &[PathBuf]) -> (Vec<PathBuf>, bool) {
     const ENTRY_LIMIT: usize = 20_000;
     let mut files = Vec::new();
-    let mut folders: Vec<_> = roots.iter().rev().cloned().collect();
+    let mut folders: std::collections::VecDeque<_> = roots.iter().cloned().collect();
     let mut scanned = std::collections::HashSet::new();
     let mut visited = 0;
-    'folders: while let Some(folder) = folders.pop() {
+    'folders: while let Some(folder) = folders.pop_front() {
         if !scanned.insert(folder.clone()) {
             continue;
         }
@@ -201,11 +246,8 @@ pub fn scan_folders(roots: &[PathBuf]) -> (Vec<PathBuf>, bool) {
             };
             let path = entry.path();
             if kind.is_dir() {
-                if !matches!(
-                    entry.file_name().to_str(),
-                    Some(".git" | "node_modules" | "target" | ".venv")
-                ) {
-                    folders.push(path);
+                if !entry.file_name().to_str().is_some_and(ignored_directory) {
+                    folders.push_back(path);
                 }
             } else if kind.is_file() {
                 files.push(path);
@@ -310,6 +352,21 @@ pub fn delete_entry(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_scan_skips_generated_directories_but_keeps_source() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(root.path().join("src"))?;
+        fs::write(root.path().join("src/main.rs"), "fn main() {}")?;
+        for dir in ["tmp/cache", "log", "vendor/gem", "node_modules/pkg", "dist"] {
+            fs::create_dir_all(root.path().join(dir))?;
+            fs::write(root.path().join(dir).join("generated.txt"), "generated")?;
+        }
+        let (files, limited) = scan_folders(&[root.path().to_path_buf()]);
+        assert!(!limited);
+        assert_eq!(files, vec![root.path().join("src/main.rs")]);
+        Ok(())
+    }
 
     #[test]
     fn folders_expand_on_demand_and_collapse_their_descendants() -> io::Result<()> {
