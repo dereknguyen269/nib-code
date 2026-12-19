@@ -1,10 +1,14 @@
-# Phase 3 — Sublime feel: plan (bundle A)
+# Phase 3 plan and results — editing, search, and recovery
+
+Historical plan and implementation notes. The baseline, proposed dependencies,
+and limitations describe Phase 3. See the [editor guide](docs/editor.md) for
+current behavior and the [macOS checklist](docs/macos-checks.md) for verification.
 
 Selected scope: editing power + find/replace + fuzzy navigation + safety.
 Explicitly **not** in Phase 3: syntax highlighting (Phase 4), tabs/config/theme
 (Phase 5), LSP, terminal, git, minimap, split panes, plugins.
 
-**Entry gate (unchanged):** the Phase 2 manual IME/visual check in `PHASE2.md`.
+The original entry gate was the [Phase 2 manual IME and visual check](PHASE2.md#manual-verification).
 Slice 3A's `nib-core` work is UI-free and can proceed regardless; wiring
 multi-caret IME behavior in `nib-ui` waits until that gate passes (or the
 egui/glow fallback in `SPIKE.md` is chosen).

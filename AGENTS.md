@@ -23,7 +23,12 @@ Use Rust 2021 and format with `cargo fmt --all`. Use four-space indentation, `sn
 
 ## Testing
 
-Keep unit tests beside the implementation in `#[cfg(test)]` modules. Use descriptive names such as `regex_find_steps_are_bounded_too`. Extend the Proptest model in `nib-core/tests/property.rs` when changing buffer or undo invariants. See `nib-ui/tests/find_scan.rs` for incremental search tests. For rendering or input changes, follow the macOS visual and IME checklist in `PHASE2.md`.
+Keep unit tests beside the implementation in `#[cfg(test)]` modules. Use
+descriptive names such as `regex_find_steps_are_bounded_too`. Extend the
+Proptest model in `nib-core/tests/property.rs` when changing buffer or undo
+invariants. See `nib-ui/tests/find_scan.rs` for incremental search tests.
+For rendering or input changes, follow the
+[macOS verification checklist](docs/macos-checks.md).
 
 ## Commits and Pull Requests
 

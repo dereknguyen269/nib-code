@@ -1,4 +1,8 @@
-# Phase 2 — window + render: report
+# Phase 2 report — window and rendering
+
+Historical report. Dependency versions, feature limitations, and measurements
+below describe the Phase 2 build. See the [editor guide](docs/editor.md) for
+current behavior.
 
 Built: `nib-ui` (winit 0.30 + wgpu 25 + glyphon 0.9/cosmic-text 0.14) and the
 `nib` binary. You can open a file, edit it, and save it.
@@ -28,8 +32,8 @@ scripts/bench-nib.sh results/sample.txt        # launch bench (10 runs)
   wheel scrolling, horizontal scroll follows caret.
 - IME: `Ime::Preedit` renders inline at the caret with an underline;
   `Ime::Commit` inserts. Plain `KeyEvent.text` insertion is suppressed while
-  a preedit is active to avoid double-insert. **Not yet human-verified** (see
-  checklist below) — this remains the Phase-2 exit gate item.
+  a preedit is active to avoid double-insert. **Not yet human-verified** (see the
+  [macOS checklist](docs/macos-checks.md)) — this remains the Phase-2 exit gate item.
 
 ## Measured (release, this Mac, warm; `scripts/bench-nib.sh`)
 
@@ -42,65 +46,20 @@ Frame times in bench mode show the same ~30 ms occluded-window throttling
 pattern seen in the spike (windows launched unfocused in a loop); the
 trustworthy signal is steady-state frames at **3–6 ms**, i.e. inside the
 16 ms scroll budget. True keystroke→pixel p95 needs the `NIB_PERF=1`
-interactive measurement below.
+interactive measurement in the [macOS checklist](docs/macos-checks.md).
 
 **Budget honesty:** launch→first-frame <50 ms is *not* met (median 68 ms) —
 winit `EventLoop::new` + macOS window creation alone measured 56 ms+ warm.
 The amended target from `SPIKE.md` (text-interactive <150 ms median) **is**
 met at 80 ms. First run after a rebuild is a cold-shader outlier (~230/535 ms).
 
-## Manual gate — please run (IME + visual)
+## Manual verification
 
-```sh
-cargo run --release -p nib -- results/sample.txt
-```
+The phase left native IME verification pending. The current procedure is in
+the [macOS verification checklist](docs/macos-checks.md). The original renderer
+fallback and its criteria are recorded in [SPIKE.md](SPIKE.md).
 
-1. Enable the macOS **Vietnamese** input source (Telex or VNI). Click into the
-   text, type `tieengs vieejt` (Telex): composition/preedit should show inline
-   with underline, commit should produce `tiếng việt` exactly once. Watch
-   stderr for `nib:ime_preedit` / `nib:ime_commit`.
-2. Sample-file rendering: Vietnamese `đường trường được`, 👨‍👩‍👧‍👦 / 👋🏽 / 🇻🇳
-   (record tofu vs glyph), combining `é`.
-3. Edit + ⌘S: file on disk updated, `● modified` clears. ⌘O opens a picker.
-4. Mouse: click-place caret, drag-select, wheel-scroll a big file
-   (`results/big.txt`), arrows/Home/End/⇧-arrows.
-5. With `NIB_PERF=1`, type on a 10k-line file and check the
-   `input_to_present` log stays <10 ms typically.
-
-If IME commit/preedit misbehaves under winit, the fallback recorded in
-`SPIKE.md` is egui/glow for the input layer — decide before Phase 3 builds
-multi-cursor/fuzzy UI on top.
-
-## Built-in terminal — macOS manual checklist
-
-Automated checks cover PTY startup, working directory, resize, input, exit,
-cleanup, bounded scrollback, ANSI parsing, and terminal text layout. Native
-pointer interaction and IME still require a human pass:
-
-1. Open a project, press Ctrl+backtick, and run `pwd`, `stty size`, and a command
-   with colored output. Tab completion and Up/Down should use shell history.
-2. Drag the panel's top edge and resize the window. `stty size` should track the
-   visible rows and columns. Hide and reopen the panel; the shell should persist.
-3. Run `sleep 30`, then Ctrl+C. The prompt should return. Ctrl+A/E/U/L/D should
-   reach the shell without changing the document or invoking editor commands.
-4. Paste with Cmd+V; Copy/Cmd+C should copy the visible terminal output. Click
-   the editor, type, undo, and return to the terminal; input must follow focus.
-5. With Vietnamese Telex/VNI enabled, compose `tiếng việt` in the terminal.
-   Preedit should appear at its cursor with an underline and commit exactly once.
-6. Produce several pages of output; wheel and Shift+PageUp/PageDown should browse
-   history. Type to return to the prompt. Try `less` or `vim` and verify that
-   quitting restores the normal screen. Run `exit`, then use Restart.
-7. Use + New, Ctrl+Shift+backtick, and View → New Terminal to start several
-   shells. Set different variables/directories in each and switch with the tabs
-   and Ctrl+PageUp/PageDown; their input, output, and scrollback must stay separate.
-   Start a command in one tab and switch away; it must continue in the background.
-   Create enough tabs to overflow the strip and verify the navigation arrows.
-   Close one tab with its ×, restart another, and hide/reopen the panel; the other
-   shells should retain their state. Closing the last tab should hide the panel.
-
-The native terminal checklist has not been human-verified.
-
-## Known Phase-2 shortcuts
+## Limitations at the end of Phase 2
 
 - No syntax highlighting (Phase 4), no tabs/config/theme (Phase 5), no desired-
   column memory for ↑/↓ across short lines, no wrap (long lines h-scroll),
