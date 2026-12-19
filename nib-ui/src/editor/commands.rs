@@ -3,6 +3,18 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     NewFile,
+    ToggleComment,
+    JumpBracket,
+    Completion,
+    Hover,
+    Diagnostics,
+    Format,
+    References,
+    RenameSymbol,
+    SplitEditor,
+    SwapSplit,
+    GitChanges,
+
     OpenFile,
     OpenFolder,
     RecentFiles,
@@ -42,7 +54,17 @@ impl ToolbarMenu {
         [Self::File, Self::View, Self::Window]
             .into_iter()
             .flat_map(|menu| menu.actions().iter().copied())
-            .chain([Command::SwitchTheme])
+            .chain([
+                Command::SwitchTheme,
+                Command::ToggleComment,
+                Command::JumpBracket,
+                Command::Completion,
+                Command::Hover,
+                Command::Diagnostics,
+                Command::Format,
+                Command::References,
+                Command::RenameSymbol,
+            ])
     }
 
     pub(super) fn actions(self) -> &'static [Command] {
@@ -73,6 +95,9 @@ impl ToolbarMenu {
                 Command::ToggleTerminal,
                 Command::NewTerminal,
                 Command::OpenTerminal,
+                Command::SplitEditor,
+                Command::SwapSplit,
+                Command::GitChanges,
             ],
             Self::Window => &[
                 Command::NewWindow,
@@ -87,6 +112,18 @@ impl Command {
     pub fn label(self) -> &'static str {
         match self {
             Self::NewFile => "New File",
+            Self::ToggleComment => "Toggle Line Comment",
+            Self::JumpBracket => "Jump to Matching Bracket",
+            Self::Completion => "Show Completions",
+            Self::Hover => "Show Symbol Information",
+            Self::Diagnostics => "Show Diagnostics",
+            Self::Format => "Format Document",
+            Self::References => "Find References",
+            Self::RenameSymbol => "Rename Symbol…",
+            Self::SplitEditor => "Toggle Split Editor",
+            Self::SwapSplit => "Switch Split Pane",
+            Self::GitChanges => "Show Git Changes",
+
             Self::OpenFile => "Open File…",
             Self::OpenFolder => "Open Folder…",
             Self::RecentFiles => "Recent Files…",
@@ -119,6 +156,8 @@ impl Command {
     pub(super) fn shortcut(self) -> &'static str {
         match self {
             Self::NewFile => "N",
+            Self::ToggleComment => "/",
+            Self::Completion => "Ctrl+Space",
             Self::OpenFile => "O",
             Self::OpenFolder => "Shift+O",
             Self::RecentFiles => "E",
@@ -156,7 +195,9 @@ impl Editor {
 
     pub(super) fn action_enabled(&self, command: Command) -> bool {
         match command {
-            Command::Save => !self.tabs.active.read_only,
+            Command::Save | Command::ToggleComment | Command::Format | Command::RenameSymbol => {
+                !self.tabs.active.read_only
+            }
             Command::Reload => self.tabs.active.path.is_some(),
             Command::IncreaseTextSize => self.settings.font_size < MAX_FONT_SIZE,
             Command::DecreaseTextSize => self.settings.font_size > MIN_FONT_SIZE,
@@ -177,6 +218,29 @@ impl Editor {
         }
         match command {
             Command::NewFile => self.new_file(),
+            Command::ToggleComment => self.toggle_comment(),
+            Command::JumpBracket => self.jump_to_bracket(),
+            Command::Completion => {
+                self.run_code_tool(crate::definition::semantic::tools::Action::Complete)
+            }
+            Command::Hover => self.run_code_tool(crate::definition::semantic::tools::Action::Hover),
+            Command::Diagnostics => {
+                self.run_code_tool(crate::definition::semantic::tools::Action::Diagnose)
+            }
+            Command::Format => {
+                self.run_code_tool(crate::definition::semantic::tools::Action::Format {
+                    tab_size: self.tabs.active.indent.width,
+                    spaces: self.tabs.active.indent.unit.starts_with(' '),
+                })
+            }
+            Command::References => {
+                self.run_code_tool(crate::definition::semantic::tools::Action::References)
+            }
+            Command::RenameSymbol => self.rename_prompt(),
+            Command::SplitEditor => self.toggle_split(),
+            Command::SwapSplit => self.swap_split(),
+            Command::GitChanges => self.show_git_changes(),
+
             Command::OpenFile => self.do_open(),
             Command::OpenFolder => self.pick_folder(false),
             Command::RecentFiles => self.toggle_recent_picker(),

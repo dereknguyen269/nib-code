@@ -22,7 +22,7 @@ fn time_shape(fs: &mut FontSystem, text: &str) -> f64 {
     let t = Instant::now();
     let mut buf = Buffer::new(fs, Metrics::new(15.0, 21.0));
     buf.set_size(fs, Some(900.0), Some(10_000_000.0));
-    buf.set_text(fs, text, &Attrs::new().family(Family::Monospace), Shaping::Advanced);
+    buf.set_text(fs, text, &Attrs::new().family(Family::Monospace), Shaping::Advanced, None);
     buf.shape_until_scroll(fs, false);
     let glyphs: usize = buf.layout_runs().map(|r| r.glyphs.len()).sum();
     let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -57,7 +57,7 @@ fn main() {
     let t = Instant::now();
     let mut buf = Buffer::new(&mut fs, Metrics::new(15.0, 21.0));
     buf.set_size(&mut fs, Some(900.0), Some(1000.0));
-    buf.set_text(&mut fs, &text10k, &Attrs::new().family(Family::Monospace), Shaping::Advanced);
+    buf.set_text(&mut fs, &text10k, &Attrs::new().family(Family::Monospace), Shaping::Advanced, None);
     buf.set_scroll(glyphon::cosmic_text::Scroll { line: 5000, vertical: 0.0, horizontal: 0.0 });
     buf.shape_until_scroll(&mut fs, true);
     let glyphs: usize = buf.layout_runs().map(|r| r.glyphs.len()).sum();
@@ -71,7 +71,7 @@ fn main() {
     for _ in 0..reps {
         let mut buf = Buffer::new(&mut fs, Metrics::new(15.0, 21.0));
         buf.set_size(&mut fs, Some(900.0), Some(100.0));
-        buf.set_text(&mut fs, line, &Attrs::new().family(Family::Monospace), Shaping::Advanced);
+        buf.set_text(&mut fs, line, &Attrs::new().family(Family::Monospace), Shaping::Advanced, None);
         buf.shape_until_scroll(&mut fs, true);
         std::hint::black_box(buf.layout_runs().map(|r| r.glyphs.len()).sum::<usize>());
     }

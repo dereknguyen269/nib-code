@@ -1,6 +1,7 @@
 use super::Lookup;
 use crate::syntax::Language;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
@@ -12,6 +13,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use url::Url;
 
+pub mod tools;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn lookup(
@@ -22,33 +25,11 @@ pub fn lookup(
     workspace: Option<&Path>,
     open: &HashMap<PathBuf, Option<String>>,
 ) -> Option<Lookup> {
-    let root = project_root(path, workspace, language)?;
-    let dirs = tool_directories();
-    let (mut command, tsserver) = server_command(&dirs, language)?;
-    // Ruby's indexer expects a Bundler context even for standalone scripts.
-    // An empty temporary Gemfile keeps the workspace and its dependencies untouched.
-    let _ruby_bundle = if language == Language::Ruby {
-        let gemfile = tempfile::NamedTempFile::new().ok()?;
-        command.env("BUNDLE_GEMFILE", gemfile.path());
-        Some(gemfile)
-    } else {
-        None
-    };
-    let child = Server::start(command, &dirs, root, !tsserver).ok()?;
-    let open = open.iter().filter_map(|(path, source)| {
-        path.starts_with(root)
-            .then_some((path.as_path(), source.as_deref()?))
-    });
+    let session = session(path, text, language, workspace, open, false)?;
+    let child = &session.server;
+    let uri = session.uri;
     let (line, character) = position;
-    if tsserver {
-        for (file, source) in open.chain(std::iter::once((path, text))) {
-            child
-                .send(&json!({
-                    "type": "request", "seq": 0, "command": "open",
-                    "arguments": {"file": file, "fileContent": source, "projectRootPath": root}
-                }))
-                .ok()?;
-        }
+    if session.tsserver {
         let args = json!({"file": path, "line": line + 1, "offset": character + 1});
         child
             .send(&json!({
@@ -66,59 +47,6 @@ pub fn lookup(
         return unique_target(targets);
     }
 
-    let root_uri = Url::from_directory_path(root).ok()?.to_string();
-    child
-        .send(&json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {
-                "processId": std::process::id(), "rootUri": root_uri,
-                "workspaceFolders": [{"uri": root_uri, "name": root.file_name().unwrap_or_default().to_string_lossy()}],
-                "capabilities": {
-                    "general": {"positionEncodings": ["utf-16"]},
-                "window": {"workDoneProgress": language == Language::Ruby},
-                    "textDocument": {"definition": {"linkSupport": true}}
-                },
-                "initializationOptions": if language == Language::Ruby {
-                json!({"formatter": "none", "linters": []})
-            } else {
-                json!({})
-            }
-            }
-        }))
-        .ok()?;
-    child.response("id", 1)?.get("result")?;
-    child
-        .send(&json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
-        .ok()?;
-    for (file, source) in open.chain(std::iter::once((path, text))) {
-        let uri = Url::from_file_path(file).ok()?.to_string();
-        let id = match language {
-            Language::Go => "go",
-            Language::Ruby => "ruby",
-            _ => match file.extension().and_then(|ext| ext.to_str()) {
-                Some("ts" | "mts" | "cts") => "typescript",
-                Some("tsx") => "typescriptreact",
-                Some("jsx") => "javascriptreact",
-                _ => "javascript",
-            },
-        };
-        child.send(&json!({
-            "jsonrpc": "2.0", "method": "textDocument/didOpen",
-            "params": {"textDocument": {"uri": uri, "languageId": id, "version": 1, "text": source}}
-        })).ok()?;
-    }
-    if language == Language::Ruby {
-        // Ruby LSP indexes on a separate thread after initialization.
-        while let Some(event) = child.event() {
-            if event["method"] == "$/progress"
-                && event["params"]["token"] == "indexing-progress"
-                && event["params"]["value"]["kind"] == "end"
-            {
-                break;
-            }
-        }
-    }
-    let uri = Url::from_file_path(path).ok()?.to_string();
     child.send(&json!({
         "jsonrpc": "2.0", "id": 2, "method": "textDocument/definition",
         "params": {"textDocument": {"uri": uri}, "position": {"line": line, "character": character}}
@@ -145,6 +73,112 @@ pub fn lookup(
     }))
 }
 
+struct Session {
+    server: Server,
+    uri: String,
+    tsserver: bool,
+    _ruby_bundle: Option<tempfile::NamedTempFile>,
+}
+
+fn session(
+    path: &Path,
+    text: &str,
+    language: Language,
+    workspace: Option<&Path>,
+    open: &HashMap<PathBuf, Option<String>>,
+    tools: bool,
+) -> Option<Session> {
+    let root = project_root(path, workspace, language)?;
+    let dirs = tool_directories();
+    let (mut command, tsserver) = server_command(&dirs, language)?;
+    // Ruby's indexer expects a Bundler context even for standalone scripts.
+    // An empty temporary Gemfile keeps the workspace and its dependencies untouched.
+    let ruby_bundle = if language == Language::Ruby {
+        let gemfile = tempfile::NamedTempFile::new().ok()?;
+        command.env("BUNDLE_GEMFILE", gemfile.path());
+        Some(gemfile)
+    } else {
+        None
+    };
+    let child = Server::start(command, &dirs, root, !tsserver).ok()?;
+    let open = open.iter().filter_map(|(path, source)| {
+        path.starts_with(root)
+            .then_some((path.as_path(), source.as_deref()?))
+    });
+    let uri = Url::from_file_path(path).ok()?.to_string();
+    if tsserver {
+        for (file, source) in open.chain(std::iter::once((path, text))) {
+            child
+                .send(&json!({
+                    "type": "request", "seq": 0, "command": "open",
+                    "arguments": {"file": file, "fileContent": source, "projectRootPath": root}
+                }))
+                .ok()?;
+        }
+    } else {
+        let root_uri = Url::from_directory_path(root).ok()?.to_string();
+        child
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "processId": std::process::id(), "rootUri": root_uri,
+                "workspaceFolders": [{"uri": root_uri, "name": root.file_name().unwrap_or_default().to_string_lossy()}],
+                "capabilities": {
+                    "general": {"positionEncodings": ["utf-16"]},
+                "window": {"workDoneProgress": language == Language::Ruby},
+                    "workspace": {"workspaceEdit": {"documentChanges": true}},
+                    "textDocument": {"definition": {"linkSupport": true}}
+                },
+                "initializationOptions": if language == Language::Ruby {
+                json!({"formatter": if tools { "auto" } else { "none" }, "linters": []})
+            } else {
+                json!({})
+            }
+            }
+        }))
+        .ok()?;
+        child.response("id", 1)?.get("result")?;
+        child
+            .send(&json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+            .ok()?;
+        for (file, source) in open.chain(std::iter::once((path, text))) {
+            let uri = Url::from_file_path(file).ok()?.to_string();
+            let id = match language {
+                Language::Go => "go",
+                Language::Rust => "rust",
+                Language::Ruby => "ruby",
+                _ => match file.extension().and_then(|ext| ext.to_str()) {
+                    Some("ts" | "mts" | "cts") => "typescript",
+                    Some("tsx") => "typescriptreact",
+                    Some("jsx") => "javascriptreact",
+                    _ => "javascript",
+                },
+            };
+            child.send(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": id, "version": 1, "text": source}}
+        })).ok()?;
+        }
+        if language == Language::Ruby {
+            // Ruby LSP indexes on a separate thread after initialization.
+            while let Some(event) = child.event() {
+                if event["method"] == "$/progress"
+                    && event["params"]["token"] == "indexing-progress"
+                    && event["params"]["value"]["kind"] == "end"
+                {
+                    break;
+                }
+            }
+        }
+    }
+    Some(Session {
+        server: child,
+        uri,
+        tsserver,
+        _ruby_bundle: ruby_bundle,
+    })
+}
+
 fn index(value: &Value) -> Option<usize> {
     usize::try_from(value.as_u64()?).ok()
 }
@@ -166,6 +200,7 @@ fn project_root<'a>(
     let parent = path.parent()?;
     let markers: &[&str] = match language {
         Language::Go => &["go.work", "go.mod"],
+        Language::Rust => &["Cargo.toml", "rust-project.json"],
         Language::Ruby => &["Gemfile", ".ruby-version", ".git"],
         Language::JavaScript => &["tsconfig.json", "jsconfig.json", "package.json"],
         _ => return None,
@@ -233,6 +268,7 @@ fn server_command(dirs: &[PathBuf], language: Language) -> Option<(Command, bool
     };
     match language {
         Language::Go => Some((Command::new(find("gopls")?), false)),
+        Language::Rust => Some((Command::new(find("rust-analyzer")?), false)),
         Language::Ruby => {
             let launcher = find("ruby-lsp")?;
             let ruby = launcher.with_file_name("ruby");
@@ -282,6 +318,7 @@ struct Server {
     output: Receiver<Value>,
     deadline: Instant,
     lsp: bool,
+    diagnostics: RefCell<HashMap<String, Vec<Value>>>,
 }
 
 impl Server {
@@ -322,6 +359,7 @@ impl Server {
             output,
             deadline: Instant::now() + REQUEST_TIMEOUT,
             lsp,
+            diagnostics: RefCell::default(),
         })
     }
 
@@ -357,6 +395,16 @@ impl Server {
                     self.send(&json!({"jsonrpc": "2.0", "id": request, "result": result}))
                         .ok()?;
                     continue;
+                }
+            }
+            if self.lsp && message["method"] == "textDocument/publishDiagnostics" {
+                if let (Some(uri), Some(items)) = (
+                    message["params"]["uri"].as_str(),
+                    message["params"]["diagnostics"].as_array(),
+                ) {
+                    self.diagnostics
+                        .borrow_mut()
+                        .insert(uri.into(), items.clone());
                 }
             }
             return Some(message);

@@ -3,6 +3,8 @@ use super::*;
 
 const ROW_H: f32 = 36.0;
 const BAR_PAD: f32 = 8.0;
+const COMPACT_WIDTH: f32 = 430.0;
+const STACKED_REPLACE_WIDTH: f32 = 240.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FindControl {
@@ -48,7 +50,7 @@ struct FindLayout {
 impl FindLayout {
     fn new(left: f32, top: f32, width: f32, s: f32, replace: bool, writable: bool) -> Self {
         use FindControl::*;
-        let compact = width / s < 430.0;
+        let compact = width / s < COMPACT_WIDTH;
         let mut controls = Vec::with_capacity(13);
         let mut item = |control, x, y, w| {
             controls.push((
@@ -83,10 +85,13 @@ impl FindLayout {
         }
         if replace {
             let y = ROW_H * if compact { 2.0 } else { 1.0 };
-            item(Replacement, BAR_PAD, y, right - BAR_PAD - 140.0);
-            item(PreserveCase, right - 134.0, y, 26.0);
-            item(ReplaceOne, right - 104.0, y, 62.0);
-            item(ReplaceAll, right - 38.0, y, 36.0);
+            let stacked = width / s < STACKED_REPLACE_WIDTH;
+            let field_right = if stacked { right } else { right - 140.0 };
+            item(Replacement, BAR_PAD, y, field_right - BAR_PAD);
+            let actions_y = y + if stacked { ROW_H } else { 0.0 };
+            item(PreserveCase, right - 134.0, actions_y, 26.0);
+            item(ReplaceOne, right - 104.0, actions_y, 62.0);
+            item(ReplaceAll, right - 38.0, actions_y, 36.0);
         }
         Self { controls }
     }
@@ -95,8 +100,9 @@ impl FindLayout {
 impl Editor {
     pub(super) fn search_bar_height(&self) -> f32 {
         let rows = if self.find_open {
-            let compact = self.editor_right() - self.tree_width() < 430.0 * self.scale();
-            1 + u8::from(compact) + u8::from(self.find.replace_mode)
+            let width = (self.editor_right() - self.tree_width()) / self.scale();
+            1 + u8::from(width < COMPACT_WIDTH)
+                + u8::from(self.find.replace_mode) * (1 + u8::from(width < STACKED_REPLACE_WIDTH))
         } else {
             u8::from(self.goto.is_some())
         };
@@ -148,23 +154,33 @@ impl Editor {
     pub(super) fn use_find_control(&mut self, control: FindControl) {
         use FindControl::*;
         match control {
-            Query => self.find.focus = Field::Query,
-            Replacement => self.find.focus = Field::Replace,
+            Query | Replacement => {
+                self.terminal.focused = false;
+                self.preedit.clear();
+                self.find_focused = true;
+                self.find.select_all = false;
+                self.find.focus = if control == Query {
+                    Field::Query
+                } else {
+                    Field::Replace
+                };
+            }
             ToggleReplace if !self.tabs.active.read_only => {
                 self.find.replace_mode = !self.find.replace_mode;
                 if !self.find.replace_mode {
                     self.find.focus = Field::Query;
+                    self.find.select_all = false;
                 }
                 self.ensure_cursor_visible();
             }
-            Case | Word | Regex | PreserveCase => {
+            PreserveCase => self.find.preserve_case = !self.find.preserve_case,
+            Case | Word | Regex => {
                 let caret = self.primary_head();
                 self.find
                     .rescan_with(&self.tabs.active.buffer, caret, |find| match control {
                         Case => find.opts.case_sensitive = !find.opts.case_sensitive,
                         Word => find.opts.whole_word = !find.opts.whole_word,
                         Regex => find.opts.regex = !find.opts.regex,
-                        PreserveCase => find.preserve_case = !find.preserve_case,
                         _ => unreachable!(),
                     });
             }
@@ -223,9 +239,15 @@ impl Editor {
                 } else {
                     (Field::Replace, &self.find.replacement, "Replace with")
                 };
-                let focused = field == self.find.focus;
+                let focused = self.find_focused && field == self.find.focus;
                 bounds.fill(rects, 6.0 * s, if focused { p.accent } else { p.border });
                 bounds.inset(s, s).fill(rects, 5.0 * s, p.input);
+                let selected = focused && self.find.select_all && !text.is_empty();
+                if selected {
+                    bounds
+                        .inset(4.0 * s, 3.0 * s)
+                        .fill(rects, 3.0 * s, p.selection);
+                }
                 let chars = ((bounds.w / s - 20.0) / 6.6) as usize;
                 let label = if text.is_empty() {
                     if focused {
@@ -235,7 +257,7 @@ impl Editor {
                     }
                 } else {
                     let fitted = fit_monospace(text, chars);
-                    if focused {
+                    if focused && !selected {
                         format!("{fitted}▏")
                     } else {
                         fitted
@@ -286,7 +308,7 @@ mod tests {
 
     #[test]
     fn find_controls_fit_on_narrow_and_wide_editor_panes() {
-        for width in [240.0, 270.0, 429.0, 430.0, 800.0] {
+        for width in [160.0, 239.0, 240.0, 270.0, 429.0, 430.0, 800.0] {
             for replace in [false, true] {
                 let layout = FindLayout::new(0.0, 0.0, width, 1.0, replace, true);
                 for (index, (_, bounds)) in layout.controls.iter().enumerate() {

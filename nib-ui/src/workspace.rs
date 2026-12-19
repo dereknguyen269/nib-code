@@ -266,7 +266,6 @@ pub fn relocated_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub fn rename_target(path: &Path, name: &str) -> io::Result<PathBuf> {
     use std::path::Component;
     let mut components = Path::new(name).components();

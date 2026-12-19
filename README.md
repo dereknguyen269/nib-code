@@ -149,7 +149,7 @@ common generated/cache folders such as `tmp`, `log`, `vendor`, `dist`, and `buil
 Press **⌘Shift+F** (**Ctrl+Shift+F** elsewhere), or choose **File → Find in Project…**,
 to search text across every project in the window. Type a keyword, use **↑/↓**
 to browse matches, and press **Enter** to open the file and select the match.
-Search is literal and case-insensitive, includes unsaved edits in open files, and
+Search defaults to literal, case-insensitive matching, includes unsaved edits in open files, and
 shows a file, line, column, and preview for each match. With no project open, it
 searches named open tabs. It skips binary/non-UTF-8 files and files over 2 MiB,
 and uses the same excluded folders as Quick Open. Searches are bounded to 20,000
@@ -222,6 +222,32 @@ and reflect unsaved edits in open files. Use **↑/↓** and **Enter** or click
 a result to jump to it. The search recognizes common declarations and skips
 source files over 2 MiB.
 
+### Language tools
+
+Open the command palette and run **Show Completions** (also **Ctrl+Space**),
+**Show Symbol Information**, **Show Diagnostics**, **Find References**,
+**Format Document**, or **Rename Symbol**. Nib uses an installed language tool
+for Go (gopls), Rust (rust-analyzer), Ruby (Ruby LSP), and JavaScript or
+TypeScript (typescript-language-server or tsserver). Available actions depend
+on the server and project configuration.
+
+**Show Diagnostics** checks the current buffer on demand and marks lines in the
+gutter. Select a diagnostic or reference in the results to jump to it.
+**Rename Symbol** asks for the new name and shows the number of affected files
+before applying changes in unsaved tabs. Format and rename are undoable in
+each affected tab.
+
+### Replace in project
+
+Open **Find in Project** and use **⌘⌥R** for regex or **⌘⌥C** for
+case-sensitive matching. On other platforms use Ctrl+Alt. Search starts with
+literal, case-insensitive matching. With a search term entered, press
+**Shift+Enter**, enter the replacement, and press **Enter** to preview the
+changes. Regex replacements support capture references such as `$1`. Use
+**Shift+Enter** from the preview to confirm and apply the edits in unsaved
+tabs. Changes use one undo operation per file. Narrow searches with incomplete
+results before applying a replacement.
+
 ## Edit and find text
 
 Shortcuts below use macOS notation: **⌘** Command, **⌥** Option, and **⇧** Shift.
@@ -271,6 +297,16 @@ Use **⌘C**, **⌘X**, and **⌘V** to copy, cut, and paste (**Ctrl** on other
 platforms). **Enter** carries the line's indentation forward. **Tab** indents
 selected lines, and **Shift+Tab** removes one level of indentation.
 
+Use **⌘/** to toggle line comments for supported source types. In source
+files, typing `(`, `[`, or `{` can insert the closing bracket or surround the
+selection. Nib underlines the matching pair near the caret. Use **Jump to
+Matching Bracket** in the command palette to move between them.
+
+For project indentation, set `indent_style`, `indent_size`, and `tab_width` in
+`.editorconfig`. Matching sections in nearer directories override parent
+settings. For example, use `[*.rs]` with `indent_style = space` and
+`indent_size = 4` to indent Rust files by four spaces.
+
 ## Adjust the editor view
 
 On macOS, open a Markdown file and choose **View → Toggle Markdown Preview**
@@ -287,6 +323,15 @@ Use **View → Increase Editor Text Size**, **Decrease Editor Text Size**, or
 
 Use **⌘B** (**Ctrl+B**) to toggle the file sidebar. Click **Ln / Col** in the
 status bar to jump to a line. Enter `line:column` to jump to a specific column.
+
+Choose **View → Toggle Split Editor** to see another tab beside the active
+editor. Scroll the right pane independently. Click it or choose **Switch Split
+Pane** to bring that tab into the editable pane.
+
+Choose **View → Show Git Changes** to list staged, unstaged, and untracked
+changes across the workspace Git repositories. Select an existing file to
+open it. The editor gutter marks changes against HEAD, including unsaved edits.
+Markers refresh after a short pause while editing and when you save or switch files.
 
 ## Resume a coding session
 

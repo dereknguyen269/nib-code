@@ -9,10 +9,10 @@
 use glyphon::{Cache, FontSystem, Resolution, SwashCache, TextAtlas, TextRenderer, Viewport};
 use std::sync::Arc;
 use wgpu::{
-    BindGroup, BufferUsages, CommandEncoderDescriptor, CompositeAlphaMode, DeviceDescriptor,
-    Instance, InstanceDescriptor, LoadOp, MultisampleState, Operations, PresentMode,
-    RenderPassColorAttachment, RenderPassDescriptor, RequestAdapterOptions, SurfaceConfiguration,
-    TextureFormat, TextureUsages, TextureViewDescriptor,
+    BindGroup, BufferUsages, CommandEncoderDescriptor, CompositeAlphaMode, CurrentSurfaceTexture,
+    DeviceDescriptor, Instance, InstanceDescriptor, LoadOp, MultisampleState, Operations,
+    PresentMode, RenderPassColorAttachment, RenderPassDescriptor, RequestAdapterOptions,
+    SurfaceConfiguration, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 use winit::window::Window;
 
@@ -121,7 +121,7 @@ impl Renderer {
     pub async fn new_gpu(window: Arc<Window>) -> Self {
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
-        let instance = Instance::new(&InstanceDescriptor::default());
+        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&RequestAdapterOptions::default())
             .await
@@ -180,8 +180,8 @@ impl Renderer {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rect layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("rect pipeline"),
@@ -210,7 +210,7 @@ impl Renderer {
             depth_stencil: None,
             multisample: MultisampleState::default(),
             cache: None,
-            multiview: None,
+            multiview_mask: None,
         });
         crate::mark("nib:rect_pipeline_ready");
         let rect_capacity = 1024usize;
@@ -370,10 +370,12 @@ impl Renderer {
             }
         }
 
-        let frame = self
-            .surface
-            .get_current_texture()
-            .map_err(|e| format!("get_current_texture: {e:?}"))?;
+        let frame = match self.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(frame) | CurrentSurfaceTexture::Suboptimal(frame) => {
+                frame
+            }
+            status => return Err(format!("get_current_texture: {status:?}")),
+        };
         let view = frame.texture.create_view(&TextureViewDescriptor::default());
         let mut encoder = self
             .device
@@ -383,6 +385,7 @@ impl Renderer {
                 label: None,
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: &view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
                         load: LoadOp::Clear(wgpu::Color {
@@ -397,6 +400,7 @@ impl Renderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             if !rects.is_empty() {
                 pass.set_pipeline(&self.pipeline);

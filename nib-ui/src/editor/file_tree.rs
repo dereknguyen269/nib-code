@@ -1,7 +1,5 @@
 use super::*;
-#[cfg(target_os = "macos")]
-use crate::workspace::rename_target;
-use crate::workspace::{delete_entry, move_entry, relocated_path};
+use crate::workspace::{delete_entry, move_entry, relocated_path, rename_target};
 use std::collections::HashSet;
 use std::io::{self, Write};
 
@@ -73,7 +71,7 @@ enum Action {
 const ITEM_ACTIONS: &[(Action, &str)] = &[
     (Action::CopyPath, "Copy Path"),
     (Action::CopyRelativePath, "Copy Relative Path"),
-    (Action::Rename, "Rename…"),
+    (Action::Rename, "Rename"),
     (Action::Move, "Move to Folder…"),
     (Action::Delete, DELETE_LABEL),
     (Action::Refresh, "Refresh File Tree"),
@@ -120,6 +118,166 @@ impl TreeMenu {
         }
         None
     }
+}
+
+/// Inline rename state for one tree row: the edited name plus a byte-offset
+/// selection (`anchor`..`head`). Files start with the stem selected, like
+/// Finder, so typing replaces the name without touching the extension.
+pub(super) struct TreeRename {
+    pub(super) path: PathBuf,
+    pub(super) text: String,
+    anchor: usize,
+    pub(super) head: usize,
+    dragging: bool,
+}
+
+impl TreeRename {
+    fn new(path: PathBuf, directory: bool) -> Self {
+        let text = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let head = if directory {
+            text.len()
+        } else {
+            match text.rfind('.') {
+                Some(0) | None => text.len(),
+                Some(dot) => dot,
+            }
+        };
+        Self {
+            path,
+            text,
+            anchor: 0,
+            head,
+            dragging: false,
+        }
+    }
+
+    pub(super) fn selection(&self) -> (usize, usize) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    fn selected_text(&self) -> &str {
+        let (start, end) = self.selection();
+        &self.text[start..end]
+    }
+
+    fn collapse(&mut self, pos: usize) {
+        let pos = clamp_boundary(&self.text, pos);
+        self.anchor = pos;
+        self.head = pos;
+    }
+
+    fn replace_selection(&mut self, insert: &str) {
+        let (start, end) = self.selection();
+        self.text.replace_range(start..end, insert);
+        self.collapse(start + insert.len());
+    }
+
+    fn delete_backward(&mut self) {
+        let (start, end) = self.selection();
+        if start != end {
+            self.text.replace_range(start..end, "");
+            self.collapse(start);
+        } else if start > 0 {
+            let prev = prev_boundary(&self.text, start);
+            self.text.replace_range(prev..start, "");
+            self.collapse(prev);
+        }
+    }
+
+    fn delete_forward(&mut self) {
+        let (start, end) = self.selection();
+        if start != end {
+            self.text.replace_range(start..end, "");
+            self.collapse(start);
+        } else if end < self.text.len() {
+            let next = next_boundary(&self.text, end);
+            self.text.replace_range(end..next, "");
+            self.collapse(end);
+        }
+    }
+
+    fn move_left(&mut self, extend: bool) {
+        if extend {
+            self.head = prev_boundary(&self.text, self.head);
+        } else {
+            let (start, end) = self.selection();
+            self.collapse(if start != end {
+                start
+            } else {
+                prev_boundary(&self.text, self.head)
+            });
+        }
+    }
+
+    fn move_right(&mut self, extend: bool) {
+        if extend {
+            self.head = next_boundary(&self.text, self.head);
+        } else {
+            let (start, end) = self.selection();
+            self.collapse(if start != end {
+                end
+            } else {
+                next_boundary(&self.text, self.head)
+            });
+        }
+    }
+
+    fn move_home(&mut self, extend: bool) {
+        if extend {
+            self.head = 0;
+        } else {
+            self.collapse(0);
+        }
+    }
+
+    fn move_end(&mut self, extend: bool) {
+        if extend {
+            self.head = self.text.len();
+        } else {
+            let len = self.text.len();
+            self.collapse(len);
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.anchor = 0;
+        self.head = self.text.len();
+    }
+}
+
+fn clamp_boundary(text: &str, mut pos: usize) -> usize {
+    pos = pos.min(text.len());
+    while !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn prev_boundary(text: &str, pos: usize) -> usize {
+    let pos = clamp_boundary(text, pos);
+    text[..pos]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(index, _)| index)
+}
+
+fn next_boundary(text: &str, pos: usize) -> usize {
+    let pos = clamp_boundary(text, pos);
+    text[pos..]
+        .chars()
+        .next()
+        .map_or(text.len(), |c| pos + c.len_utf8())
+}
+
+fn rename_insert(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && *c != '/')
+        .filter(|c| !(cfg!(windows) && *c == '\\'))
+        .collect()
 }
 
 impl Editor {
@@ -181,6 +339,7 @@ impl Editor {
     }
 
     pub(super) fn open_tree_menu(&mut self, pos: PhysicalPosition<f64>) -> bool {
+        self.force_commit_tree_rename();
         let Some(row) = self
             .tree_row_at(pos)
             .and_then(|index| self.workspace.as_ref()?.rows.get(index))
@@ -254,6 +413,274 @@ impl Editor {
                 }
             }
             _ => {}
+        }
+        self.window.request_redraw();
+        true
+    }
+
+    fn start_tree_rename(&mut self, path: &Path) {
+        self.preedit.clear();
+        let directory = path.is_dir();
+        self.tree_rename = Some(TreeRename::new(path.to_path_buf(), directory));
+        self.tree_rename_buffer = None;
+        let visible = self.tree_visible_rows();
+        if let Some(tree) = &mut self.workspace {
+            if let Some(index) = tree.rows.iter().position(|row| row.path == path) {
+                let first = tree.first_row();
+                let delta = if index < first {
+                    index as f32 - first as f32
+                } else if index >= first + visible {
+                    (index + 1).saturating_sub(first + visible) as f32
+                } else {
+                    0.0
+                };
+                if delta != 0.0 {
+                    tree.scroll(delta, visible);
+                }
+            }
+        }
+        self.tree_cache.retain(|index, _| {
+            self.workspace
+                .as_ref()
+                .is_none_or(|tree| tree.rows.get(*index).is_some_and(|row| row.path != path))
+        });
+        self.window.request_redraw();
+    }
+
+    pub(super) fn commit_tree_rename(&mut self) {
+        self.finish_tree_rename(true);
+    }
+
+    /// Blur-style commit: closes the editor even when the name is rejected.
+    pub(super) fn force_commit_tree_rename(&mut self) {
+        self.finish_tree_rename(false);
+    }
+
+    fn finish_tree_rename(&mut self, reopen_on_error: bool) {
+        let Some(rename) = self.tree_rename.take() else {
+            return;
+        };
+        self.tree_rename_buffer = None;
+        self.preedit.clear();
+        let original = rename.path.file_name().unwrap_or_default();
+        if rename.text == original.to_string_lossy() {
+            self.window.request_redraw();
+            return;
+        }
+        let result = rename_target(&rename.path, &rename.text)
+            .and_then(|target| self.relocate_tree_entry(&rename.path, &target));
+        if let Err(err) = result {
+            self.tabs.active.status_error = Some(format!("{} · {err}", original.to_string_lossy()));
+            if reopen_on_error {
+                self.tree_rename = Some(rename);
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn cancel_tree_rename(&mut self) {
+        self.tree_rename = None;
+        self.tree_rename_buffer = None;
+        self.preedit.clear();
+        self.window.request_redraw();
+    }
+
+    fn tree_rename_row(&self) -> Option<(usize, Bounds)> {
+        let rename = self.tree_rename.as_ref()?;
+        let tree = self.workspace.as_ref()?;
+        let index = tree.rows.iter().position(|row| row.path == rename.path)?;
+        let slot = index.checked_sub(tree.first_row())?;
+        if slot >= self.tree_visible_rows() {
+            return None;
+        }
+        let y = self.tree_top() + slot as f32 * self.tree_row_h();
+        Some((
+            index,
+            Bounds::new(0.0, y, self.tree_width(), self.tree_row_h()),
+        ))
+    }
+
+    pub(super) fn tree_rename_text_left(&self, depth: usize, directory: bool) -> f32 {
+        self.tree_icon_x(depth) + if directory { 16.0 } else { 8.0 } * self.scale()
+    }
+
+    fn tree_rename_offset_at(&self, pos: PhysicalPosition<f64>) -> Option<usize> {
+        let rename = self.tree_rename.as_ref()?;
+        let (index, bounds) = self.tree_rename_row()?;
+        if !bounds.contains(pos.x as f32, pos.y as f32) {
+            return None;
+        }
+        let row = &self.workspace.as_ref()?.rows[index];
+        let left = self.tree_rename_text_left(row.depth, row.directory);
+        let local = pos.x as f32 - left;
+        let buffer = &self.tree_rename_buffer.as_ref()?.3;
+        let mut offset = rename.text.len();
+        'runs: for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                if local < glyph.x + glyph.w / 2.0 {
+                    offset = glyph.start;
+                    break 'runs;
+                }
+            }
+        }
+        if local <= 0.0 {
+            offset = 0;
+        }
+        Some(clamp_boundary(&rename.text, offset))
+    }
+
+    /// Click inside the rename row: place the cursor and start a drag.
+    /// Returns true when the click was consumed by the rename field.
+    pub(super) fn click_tree_rename(&mut self, pos: PhysicalPosition<f64>) -> bool {
+        let Some(offset) = self.tree_rename_offset_at(pos) else {
+            return false;
+        };
+        if let Some(rename) = &mut self.tree_rename {
+            rename.collapse(offset);
+            rename.dragging = true;
+        }
+        self.window.request_redraw();
+        true
+    }
+
+    pub(super) fn drag_tree_rename(&mut self, pos: PhysicalPosition<f64>) -> bool {
+        if !self
+            .tree_rename
+            .as_ref()
+            .is_some_and(|rename| rename.dragging)
+        {
+            return false;
+        }
+        if let Some(offset) = self.tree_rename_offset_at(pos) {
+            self.tree_rename.as_mut().unwrap().head = offset;
+        }
+        self.window.request_redraw();
+        true
+    }
+
+    pub(super) fn end_tree_rename_drag(&mut self) {
+        if let Some(rename) = &mut self.tree_rename {
+            rename.dragging = false;
+        }
+    }
+
+    pub(super) fn insert_tree_rename_text(&mut self, text: &str) {
+        let insert = rename_insert(text);
+        if let Some(rename) = &mut self.tree_rename {
+            rename.replace_selection(&insert);
+        }
+        self.window.request_redraw();
+    }
+
+    /// Returns true when the key was consumed by the inline rename field.
+    /// Unrelated shortcuts commit the rename and fall through to normal
+    /// shortcut handling.
+    pub(super) fn handle_tree_rename_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.tree_rename.is_none() {
+            return false;
+        }
+        let cmd = self.modifiers_super || self.modifiers_control;
+        if cmd && !self.modifiers_alt {
+            if let Key::Character(key) = &ev.logical_key {
+                match key.to_ascii_lowercase().as_str() {
+                    "a" => {
+                        self.tree_rename.as_mut().unwrap().select_all();
+                        self.window.request_redraw();
+                        return true;
+                    }
+                    "c" => {
+                        let text = self
+                            .tree_rename
+                            .as_ref()
+                            .unwrap()
+                            .selected_text()
+                            .to_owned();
+                        if !text.is_empty() {
+                            if let Err(err) = self
+                                .clipboard()
+                                .and_then(|clipboard| clipboard.set_text(text))
+                            {
+                                self.clipboard_error(err);
+                            }
+                        }
+                        return true;
+                    }
+                    "x" => {
+                        let text = self
+                            .tree_rename
+                            .as_ref()
+                            .unwrap()
+                            .selected_text()
+                            .to_owned();
+                        if !text.is_empty() {
+                            if let Err(err) = self
+                                .clipboard()
+                                .and_then(|clipboard| clipboard.set_text(text))
+                            {
+                                self.clipboard_error(err);
+                                return true;
+                            }
+                            self.tree_rename.as_mut().unwrap().replace_selection("");
+                        }
+                        self.window.request_redraw();
+                        return true;
+                    }
+                    "v" => {
+                        match self.clipboard().and_then(arboard::Clipboard::get_text) {
+                            Ok(text) => self.insert_tree_rename_text(&text),
+                            Err(arboard::Error::ContentNotAvailable) => {}
+                            Err(err) => self.clipboard_error(err),
+                        }
+                        return true;
+                    }
+                    _ => {
+                        self.force_commit_tree_rename();
+                        return false;
+                    }
+                }
+            }
+            self.force_commit_tree_rename();
+            return false;
+        }
+        if self.modifiers_control {
+            self.force_commit_tree_rename();
+            return false;
+        }
+        let extend = self.modifiers_shift;
+        match &ev.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.cancel_tree_rename();
+            }
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => {
+                self.commit_tree_rename();
+                return true;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.tree_rename.as_mut().unwrap().delete_backward();
+            }
+            Key::Named(NamedKey::Delete) => {
+                self.tree_rename.as_mut().unwrap().delete_forward();
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                self.tree_rename.as_mut().unwrap().move_left(extend);
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                self.tree_rename.as_mut().unwrap().move_right(extend);
+            }
+            Key::Named(NamedKey::Home) => {
+                self.tree_rename.as_mut().unwrap().move_home(extend);
+            }
+            Key::Named(NamedKey::End) => {
+                self.tree_rename.as_mut().unwrap().move_end(extend);
+            }
+            _ => {
+                if let Some(text) = ev.text.as_deref() {
+                    self.insert_tree_rename_text(text);
+                } else if let Key::Character(text) = &ev.logical_key {
+                    self.insert_tree_rename_text(text);
+                }
+                return true;
+            }
         }
         self.window.request_redraw();
         true
@@ -348,6 +775,17 @@ impl Editor {
             }
         }
         self.tree_cache.clear();
+        let rename_gone = self.tree_rename.as_ref().is_some_and(|rename| {
+            moved.is_none_or(|(from, _)| rename.path == from)
+                && self
+                    .workspace
+                    .as_ref()
+                    .is_none_or(|tree| !tree.rows.iter().any(|row| row.path == rename.path))
+        });
+        if rename_gone {
+            self.tree_rename = None;
+            self.tree_rename_buffer = None;
+        }
     }
 
     fn apply_tree_action(&mut self, action: Action, path: &Path) {
@@ -377,12 +815,10 @@ impl Editor {
                 }
                 return;
             }
-            Action::Rename => prompt_rename(path).and_then(|target| {
-                if let Some(target) = target {
-                    self.relocate_tree_entry(path, &target)?;
-                }
-                Ok(())
-            }),
+            Action::Rename => {
+                self.start_tree_rename(path);
+                return;
+            }
             Action::Move => {
                 let dialog = rfd::FileDialog::new()
                     .set_parent(&*self.window)
@@ -680,56 +1116,6 @@ pub(super) fn clip_menu(
     .flatten()
 }
 
-#[cfg(target_os = "macos")]
-fn prompt_rename(path: &Path) -> io::Result<Option<PathBuf>> {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSTextField};
-    use objc2_foundation::{NSSize, NSString};
-
-    let mtm = MainThreadMarker::new().expect("file tree input runs on the main thread");
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str("Rename"));
-    let field = NSTextField::textFieldWithString(&NSString::from_str(&name), mtm);
-    field.setFrameSize(NSSize::new(320.0, 24.0));
-    alert.setAccessoryView(Some(&field));
-    alert.addButtonWithTitle(&NSString::from_str("Rename"));
-    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-    alert.layout();
-    alert.window().setInitialFirstResponder(Some(&field));
-    if alert.runModal() != NSAlertFirstButtonReturn {
-        return Ok(None);
-    }
-    let input = field.stringValue().to_string();
-    if input == name {
-        return Ok(None);
-    }
-    rename_target(path, &input).map(Some)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn prompt_rename(path: &Path) -> io::Result<Option<PathBuf>> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let Some(parent) = path.parent() else {
-        return Ok(None);
-    };
-    let Some(target) = rfd::FileDialog::new()
-        .set_title("Rename")
-        .set_directory(parent)
-        .set_file_name(name.as_ref())
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    if target.parent() != Some(parent) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Use Move to Folder to change folders.",
-        ));
-    }
-    Ok(Some(target))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,6 +1140,42 @@ mod tests {
         assert_eq!(doc.buffer.text(), "before");
         assert!(doc.is_modified());
         Ok(())
+    }
+
+    #[test]
+    fn inline_rename_selects_the_stem_of_files() {
+        let file = TreeRename::new(PathBuf::from("/x/main.rs"), false);
+        assert_eq!(file.selection(), (0, 4));
+        let dotfile = TreeRename::new(PathBuf::from("/x/.gitignore"), false);
+        assert_eq!(dotfile.selection(), (0, ".gitignore".len()));
+        let plain = TreeRename::new(PathBuf::from("/x/Makefile"), false);
+        assert_eq!(plain.selection(), (0, "Makefile".len()));
+        let folder = TreeRename::new(PathBuf::from("/x/my.folder"), true);
+        assert_eq!(folder.selection(), (0, "my.folder".len()));
+    }
+
+    #[test]
+    fn inline_rename_editing_replaces_selection_and_moves() {
+        let mut rename = TreeRename::new(PathBuf::from("/x/main.rs"), false);
+        rename.replace_selection("lib");
+        assert_eq!(rename.text, "lib.rs");
+        assert_eq!(rename.selection(), (3, 3));
+        rename.delete_backward();
+        assert_eq!(rename.text, "li.rs");
+        rename.move_left(false);
+        assert_eq!(rename.selection(), (1, 1));
+        rename.move_right(true);
+        assert_eq!(rename.selection(), (1, 2));
+        rename.delete_forward();
+        assert_eq!(rename.text, "l.rs");
+        rename.select_all();
+        rename.replace_selection("tiếng mới.rs");
+        assert_eq!(rename.text, "tiếng mới.rs");
+        rename.move_home(false);
+        rename.move_right(false);
+        assert_eq!(rename.selection(), ("t".len(), "t".len()));
+        rename.delete_forward();
+        assert_eq!(rename.text, "tếng mới.rs");
     }
 
     #[test]

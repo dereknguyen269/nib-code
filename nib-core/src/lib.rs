@@ -11,3 +11,5 @@ pub mod undo;
 pub use buffer::{Buffer, CaseTransform, LineEnding};
 pub use search::{Match, Matcher, SearchOptions};
 pub use selection::Selection;
+
+pub use ropey::Rope;

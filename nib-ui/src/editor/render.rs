@@ -9,6 +9,7 @@ impl Editor {
         let frame_start = Instant::now();
         self.consume_dirty();
         self.prepare_terminal();
+        self.prepare_split();
         #[cfg(target_os = "macos")]
         self.layout_markdown_preview();
         let s = self.scale();
@@ -68,6 +69,13 @@ impl Editor {
             if let Some(tree) = &self.workspace {
                 let max_indent = (tree_w / s - 80.0).max(0.0);
                 for index in tree_rows.clone() {
+                    if self
+                        .tree_rename
+                        .as_ref()
+                        .is_some_and(|rename| rename.path == tree.rows[index].path)
+                    {
+                        continue;
+                    }
                     self.tree_cache.entry(index).or_insert_with(|| {
                         let row = &tree.rows[index];
                         let name = row
@@ -92,9 +100,52 @@ impl Editor {
                     });
                 }
             }
+            if let Some(rename) = &self.tree_rename {
+                let stale =
+                    self.tree_rename_buffer
+                        .as_ref()
+                        .is_none_or(|(text, size, scale, _)| {
+                            text != &rename.text || *size != tree_font_size || *scale != s
+                        });
+                if stale {
+                    self.tree_rename_buffer = Some((
+                        rename.text.clone(),
+                        tree_font_size,
+                        s,
+                        Self::make_label_buffer(
+                            fs,
+                            &rename.text,
+                            tree_font_size,
+                            s,
+                            Weight::NORMAL,
+                        ),
+                    ));
+                }
+            }
             if menu_h > 0.0 && self.menu_cache.is_empty() {
                 let labels = if let Some(picker) = &self.quick_open {
-                    let mut labels = vec![if picker.searching_commands() && picker.query == ">" {
+                    let mut labels = vec![if picker.mode == SearchMode::Text
+                        && picker.replacement_input.is_some()
+                    {
+                        let value = picker.replacement_input.as_deref().unwrap_or_default();
+                        if picker.previewing {
+                            format!("Preview: {:?} → {:?}", picker.query, value)
+                        } else {
+                            format!("Replace {:?} with: {}▏", picker.query, value)
+                        }
+                    } else if picker.mode == SearchMode::Text && !picker.query.is_empty() {
+                        format!(
+                            "{}{}▏",
+                            if picker.regex {
+                                "[Regex] "
+                            } else if picker.case_sensitive {
+                                "[Case] "
+                            } else {
+                                ""
+                            },
+                            picker.query
+                        )
+                    } else if picker.searching_commands() && picker.query == ">" {
                         "> Search commands… ▏".into()
                     } else if picker.query.is_empty() {
                         match picker.mode {
@@ -102,6 +153,7 @@ impl Editor {
                             SearchMode::Functions => "Search functions…  ▏".into(),
                             SearchMode::Commands => "Search commands…  ▏".into(),
                             SearchMode::Text => "Search text across project…  ▏".into(),
+                            SearchMode::Items => "Filter results…  ▏".into(),
                         }
                     } else {
                         format!("{}▏", picker.query)
@@ -110,7 +162,7 @@ impl Editor {
                         labels.push(picker.empty_label().into());
                     } else {
                         labels.extend(picker.visible_results().iter().map(|result| {
-                            if result.text_match.is_some() {
+                            if result.text_match.is_some() || result.item.is_some() {
                                 return result.label.clone();
                             }
                             let path = Path::new(&result.label);
@@ -189,10 +241,33 @@ impl Editor {
             self.ensure_shaped(line);
         }
 
+        let brackets = self.bracket_highlight();
         let mut rects: Vec<Rect> = Vec::with_capacity(64 + (last - first) * 4);
         let mut labels = Vec::new();
         rects.push(Rect::full(w, h, self.palette.canvas));
         let sels = self.tabs.active.buffer.selections();
+        for line in first..last {
+            let y = line_y(line);
+            if y >= top_h && y + line_h <= content_bottom {
+                if let Some(deletion) = self.git_line(line) {
+                    let color = if deletion {
+                        self.palette.git_delete
+                    } else {
+                        self.palette.git_change
+                    };
+                    rects.push(Rect::new(tree_w + 2.0 * s, y, 2.0 * s, line_h, color));
+                }
+                if self.has_diagnostic(line) {
+                    rects.push(Rect::new(
+                        editor_x - 5.0 * s,
+                        y + line_h * 0.2,
+                        2.0 * s,
+                        line_h * 0.6,
+                        self.palette.git_delete,
+                    ));
+                }
+            }
+        }
         let mut paint_code = |x: f32, y: f32, width: f32, height: f32, color| {
             let left = x.max(editor_x);
             let right = (x + width).min(editor_right);
@@ -226,6 +301,23 @@ impl Editor {
                     line_h,
                     self.palette.active_line,
                 );
+            }
+            if let Some((open, close)) = brackets {
+                for offset in [open, close] {
+                    if self.tabs.active.buffer.line_of_offset(offset) == line {
+                        let x = editor_x + self.x_for_offset(line, offset)
+                            - self.tabs.active.scroll_x_px;
+                        let end = editor_x + self.x_for_offset(line, offset + 1)
+                            - self.tabs.active.scroll_x_px;
+                        paint_code(
+                            x,
+                            y + line_h - 2.0 * s,
+                            (end - x).max(s),
+                            2.0 * s,
+                            self.palette.accent,
+                        );
+                    }
+                }
             }
             let (ls, le) = self
                 .tabs
@@ -304,7 +396,7 @@ impl Editor {
             }
             if (self.blink_on || !self.preedit.is_empty())
                 && menu_h == 0.0
-                && !self.find_open
+                && !self.find_focused
                 && self.goto.is_none()
                 && !self.terminal_active()
             {
@@ -319,6 +411,9 @@ impl Editor {
         }
         #[cfg(target_os = "macos")]
         self.draw_markdown_preview(&mut rects, &mut labels);
+        if menu_h == 0.0 {
+            self.draw_split(&mut rects, &mut labels);
+        }
         self.draw_chrome(&mut rects, &mut labels, menu_h);
         if let Some((thumb_y, thumb_h)) = self.scrollbar() {
             Bounds::new(source_right - 8.0 * s, thumb_y, 4.0 * s, thumb_h).fill(
@@ -360,6 +455,65 @@ impl Editor {
                             .label(if row.expanded { "▾" } else { "▸" }, self.palette.muted)
                             .centered(),
                     );
+                }
+                if let Some(rename) = self
+                    .tree_rename
+                    .as_ref()
+                    .filter(|rename| rename.path == row.path)
+                {
+                    let text_left = self.tree_rename_text_left(row.depth, row.directory);
+                    let field_x = (text_left - 3.0 * s).max(icon_x);
+                    let field_w = (tree_w - field_x - 10.0 * s).max(10.0 * s);
+                    Bounds::new(
+                        field_x - s,
+                        y + 2.0 * s,
+                        field_w + 2.0 * s,
+                        tree_row_h - 4.0 * s,
+                    )
+                    .fill(&mut rects, 4.0 * s, self.palette.accent);
+                    Bounds::new(field_x, y + 3.0 * s, field_w, tree_row_h - 6.0 * s).fill(
+                        &mut rects,
+                        3.0 * s,
+                        self.palette.panel,
+                    );
+                    if let Some(buffer) = self.tree_rename_buffer.as_ref().map(|entry| &entry.3) {
+                        let line_h = buffer.metrics().line_height;
+                        let text_top = y + (tree_row_h - line_h) * 0.5;
+                        let (sel_start, sel_end) = rename.selection();
+                        if sel_start != sel_end {
+                            for run in buffer.layout_runs() {
+                                for glyph in run.glyphs {
+                                    if glyph.start < sel_end && glyph.end > sel_start {
+                                        rects.push(Rect::new(
+                                            text_left + glyph.x,
+                                            text_top,
+                                            glyph.w,
+                                            line_h,
+                                            self.palette.selection,
+                                        ));
+                                    }
+                                }
+                            }
+                        } else if self.blink_on {
+                            let mut caret_x = text_left;
+                            for run in buffer.layout_runs() {
+                                for glyph in run.glyphs {
+                                    if glyph.end <= rename.head {
+                                        caret_x = text_left + glyph.x + glyph.w;
+                                    } else if glyph.start < rename.head {
+                                        caret_x = text_left + glyph.x + glyph.w * 0.5;
+                                    }
+                                }
+                            }
+                            rects.push(Rect::new(
+                                caret_x,
+                                text_top,
+                                1.5 * s,
+                                line_h,
+                                self.palette.caret,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -438,6 +592,23 @@ impl Editor {
                 });
             }
         }
+        if menu_h == 0.0 {
+            if let Some((x, index)) = self.split_x().zip(self.split_index()) {
+                let bounds = TextBounds {
+                    left: (x + TEXT_PAD * s) as i32,
+                    top: (top_h + line_h) as i32,
+                    right: w as i32,
+                    bottom: content_bottom as i32,
+                };
+                areas.extend(self.split.as_ref().unwrap().areas(
+                    self.tabs.get(index),
+                    line_h,
+                    self.visible_count(),
+                    bounds,
+                    self.palette.text,
+                ));
+            }
+        }
         if let Some(body) = self.terminal_body() {
             areas.extend(self.terminal.areas(body, s));
         }
@@ -449,15 +620,22 @@ impl Editor {
         if let Some(tree) = &self.workspace {
             for (slot, index) in tree_rows.enumerate() {
                 let top = tree_top + slot as f32 * tree_row_h;
-                if let Some(buffer) = self.tree_cache.get(&index) {
+                let renaming = self
+                    .tree_rename
+                    .as_ref()
+                    .is_some_and(|rename| rename.path == tree.rows[index].path);
+                let buffer = if renaming {
+                    self.tree_rename_buffer.as_ref().map(|entry| &entry.3)
+                } else {
+                    self.tree_cache.get(&index)
+                };
+                if let Some(buffer) = buffer {
                     areas.push(TextArea {
                         buffer,
-                        left: self.tree_icon_x(tree.rows[index].depth)
-                            + if tree.rows[index].directory {
-                                16.0 * s
-                            } else {
-                                8.0 * s
-                            },
+                        left: self.tree_rename_text_left(
+                            tree.rows[index].depth,
+                            tree.rows[index].directory,
+                        ),
                         top: top + (tree_row_h - LINE_H.max(tree_font_size) * s) * 0.5,
                         scale: 1.0,
                         bounds: TextBounds {
@@ -466,9 +644,9 @@ impl Editor {
                             right: (tree_w - 8.0 * s) as i32,
                             bottom: (h - status_h) as i32,
                         },
-                        default_color: if self.tabs.active.path.as_ref()
-                            == Some(&tree.rows[index].path)
-                        {
+                        default_color: if renaming {
+                            self.palette.text
+                        } else if self.tabs.active.path.as_ref() == Some(&tree.rows[index].path) {
                             self.palette.selected_text
                         } else {
                             self.palette.muted

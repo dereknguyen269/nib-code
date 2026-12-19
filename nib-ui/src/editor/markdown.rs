@@ -16,6 +16,11 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 const PREVIEW_DELAY: Duration = Duration::from_millis(180);
 const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const PREVIEW_CSS: &str = include_str!("markdown.css");
+// Local and inline images only: `https:` here would let an untrusted
+// document's remote images leak the viewer's IP and that the file was
+// opened to that server.
+const PREVIEW_CSP: &str =
+    "default-src 'none'; img-src file: data:; style-src 'unsafe-inline'; form-action 'none'";
 
 type CmarkPtr = *mut c_void;
 
@@ -239,7 +244,7 @@ impl Preview {
                 });
                 let page = format!(
                     r#"<!doctype html><html class="{theme_name}"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: data: https:; style-src 'unsafe-inline'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="{PREVIEW_CSP}">
 <meta name="viewport" content="width=device-width, initial-scale=1"><style>{PREVIEW_CSS}</style>
 </head><body><main>{body}</main></body></html>"#
                 );
@@ -520,6 +525,13 @@ mod tests {
         ] {
             assert!(html.contains(markup), "{markup}: {html}");
         }
+    }
+
+    #[test]
+    fn preview_csp_blocks_remote_images_but_allows_local_ones() {
+        assert!(!PREVIEW_CSP.contains("https:"));
+        assert!(!PREVIEW_CSP.contains("http:"));
+        assert!(PREVIEW_CSP.contains("img-src file: data:;"));
     }
 
     #[test]

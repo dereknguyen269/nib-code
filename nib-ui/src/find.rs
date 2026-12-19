@@ -35,7 +35,8 @@ pub struct FindState {
     pub preserve_case: bool,
     pub replace_mode: bool,
     pub focus: Field,
-    /// Matches in scan order: from the caret line to the end, then wrapped
+    pub(crate) select_all: bool,
+    /// Matches in scan order: from the caret to the end, then wrapped
     /// back to the start. Index 0 is therefore the first match at/after the
     /// caret, which is what Enter/⌘G navigates to first.
     pub matches: Vec<Match>,
@@ -52,6 +53,8 @@ pub struct FindState {
     pub has_navigated: bool,
     matcher: Option<Matcher>,
     start_line: usize,
+    start_offset: usize,
+    before_caret: Vec<Match>,
     line: usize,
     pass: u8,
     pub done: bool,
@@ -67,6 +70,7 @@ impl FindState {
             preserve_case: false,
             replace_mode: false,
             focus: Field::Query,
+            select_all: false,
             matches: Vec::new(),
             total: 0,
             truncated: false,
@@ -77,6 +81,8 @@ impl FindState {
             has_navigated: false,
             matcher: None,
             start_line: 0,
+            start_offset: 0,
+            before_caret: Vec::new(),
             line: 0,
             pass: 0,
             done: true,
@@ -97,6 +103,8 @@ impl FindState {
         self.done = false;
         self.pass = 0;
         self.start_line = buffer.line_of_offset(caret);
+        self.start_offset = caret.min(buffer.len_bytes());
+        self.before_caret.clear();
         self.line = self.start_line;
         self.matcher = None;
         if self.query.is_empty() {
@@ -135,12 +143,24 @@ impl FindState {
                     self.line = 0;
                     continue;
                 }
+                let remaining = self.cap.saturating_sub(self.matches.len());
+                self.truncated |= self.before_caret.len() > remaining;
+                self.matches
+                    .extend(self.before_caret.drain(..).take(remaining));
                 self.done = true;
                 break;
             }
             let n = buffer.find_in_line_into(matcher, self.line, &mut self.matches);
             self.total += n;
             found += n;
+            if self.pass == 0 && self.line == self.start_line {
+                let earlier = self
+                    .matches
+                    .partition_point(|m| m.start < self.start_offset);
+                self.truncated |= earlier > self.cap;
+                self.before_caret
+                    .extend(self.matches.drain(..earlier).take(self.cap));
+            }
             if self.matches.len() > self.cap {
                 self.matches.truncate(self.cap);
                 self.truncated = true;
@@ -298,15 +318,7 @@ impl FindState {
         self.restart(buffer, caret);
     }
 
-    pub fn push_char(&mut self, c: char) {
-        self.field_mut().push(c);
-    }
-
-    pub fn pop_char(&mut self) {
-        self.field_mut().pop();
-    }
-
-    fn field_mut(&mut self) -> &mut String {
+    pub(crate) fn field_mut(&mut self) -> &mut String {
         match self.focus {
             Field::Query => &mut self.query,
             Field::Replace => &mut self.replacement,
@@ -315,6 +327,7 @@ impl FindState {
 
     pub fn toggle_focus(&mut self) {
         if self.replace_mode {
+            self.select_all = true;
             self.focus = match self.focus {
                 Field::Query => Field::Replace,
                 Field::Replace => Field::Query,
@@ -439,6 +452,19 @@ mod tests {
         f.prev();
         assert_eq!(f.current().unwrap().start, 12);
         assert_eq!(f.label(), "2/3");
+    }
+
+    #[test]
+    fn navigation_wraps_at_the_caret_column() {
+        let buffer = Buffer::from_text("hit hit hit\nhit");
+        let mut find = FindState::new();
+        find.query = "hit".into();
+        find.restart(&buffer, 5);
+        assert!(find.finish(&buffer, Duration::from_secs(2)));
+        let offsets: Vec<_> = find.matches.iter().map(|m| m.start).collect();
+        assert_eq!(offsets, [8, 12, 0, 4]);
+        find.prev();
+        assert_eq!(find.current().unwrap().start, 4);
     }
 
     #[test]

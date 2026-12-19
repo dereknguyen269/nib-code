@@ -1,4 +1,4 @@
-mod semantic;
+pub(crate) mod semantic;
 
 use crate::{syntax::Language, workspace::scan_files};
 use regex::Regex;

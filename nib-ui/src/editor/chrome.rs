@@ -448,7 +448,9 @@ impl Editor {
             .styled(LabelStyle::Status),
         );
         let details =
-            if let Some(request) = &self.definition_pending {
+            if let Some(details) = self.code_status(line) {
+                details
+            } else if let Some(request) = &self.definition_pending {
                 format!("Finding definition {}…", request.name)
             } else if let Some(hint) = self.find.pending_hint().filter(|_| self.find_open) {
                 hint.into()

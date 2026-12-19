@@ -667,7 +667,22 @@ impl Buffer {
 
     /// Apply sorted, non-overlapping replacements as one undo group
     /// (replace-all). Returns the number of replacements applied.
-    pub fn replace_matches(&mut self, mut edits: Vec<(usize, usize, String)>) -> usize {
+    pub fn replace_matches(&mut self, edits: Vec<(usize, usize, String)>) -> usize {
+        self.apply_match_edits(edits, false)
+    }
+
+    pub fn replace_matches_preserving_selections(
+        &mut self,
+        edits: Vec<(usize, usize, String)>,
+    ) -> usize {
+        self.apply_match_edits(edits, true)
+    }
+
+    fn apply_match_edits(
+        &mut self,
+        mut edits: Vec<(usize, usize, String)>,
+        preserve_selections: bool,
+    ) -> usize {
         edits.sort_by_key(|e| e.0);
         edits.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         // Drop any overlapping ranges defensively (finders never emit them).
@@ -689,7 +704,11 @@ impl Buffer {
         if n == 0 {
             return 0;
         }
-        self.apply_ranges(filtered);
+        if preserve_selections {
+            self.apply_preserving_selections(filtered);
+        } else {
+            self.apply_ranges(filtered);
+        }
         n
     }
 
@@ -734,9 +753,11 @@ impl Buffer {
 
     /// Indent the touched lines as one edit, preserving the selected text and caret positions.
     pub fn indent_lines(&mut self, unindent: bool) -> bool {
+        self.indent_lines_with(unindent, "\t", 4)
+    }
+
+    pub fn indent_lines_with(&mut self, unindent: bool, indent: &str, width: usize) -> bool {
         let mut ranges = Vec::new();
-        let mut shifts = Vec::new();
-        let mut shift = 0isize;
         for (first, last) in self.affected_line_blocks() {
             for line in first..=last {
                 let (start, end) = self.line_content_range(line).unwrap();
@@ -744,18 +765,87 @@ impl Buffer {
                     let mut chars = self.rope.byte_slice(start..end).chars();
                     let removed = match chars.next() {
                         Some('\t') => 1,
-                        Some(' ') => 1 + chars.take(3).take_while(|ch| *ch == ' ').count(),
+                        Some(' ') => {
+                            1 + chars
+                                .take(width.saturating_sub(1))
+                                .take_while(|ch| *ch == ' ')
+                                .count()
+                        }
                         _ => continue,
                     };
                     (removed, "")
                 } else {
-                    (0, "\t")
+                    (0, indent)
                 };
                 ranges.push((start, start + removed, text.to_owned()));
-                shift += text.len() as isize - removed as isize;
-                shifts.push(shift);
             }
         }
+        self.apply_preserving_selections(ranges)
+    }
+
+    pub fn toggle_line_comments(&mut self, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
+        let mut lines = Vec::new();
+        for (first, last) in self.affected_line_blocks() {
+            for line in first..=last {
+                let (start, end) = self.line_content_range(line).unwrap();
+                let text = self.slice(start, end);
+                let trimmed = text.trim_start_matches([' ', '\t']);
+                if !trimmed.is_empty() {
+                    let marker = trimmed.strip_prefix(prefix);
+                    let removed =
+                        marker.map(|tail| prefix.len() + usize::from(tail.starts_with(' ')));
+                    lines.push((end - trimmed.len(), removed));
+                }
+            }
+        }
+        let uncomment = lines.iter().all(|(_, removed)| removed.is_some());
+        let ranges = lines
+            .into_iter()
+            .map(|(start, removed)| {
+                if uncomment {
+                    (start, start + removed.unwrap(), String::new())
+                } else {
+                    (start, start, format!("{prefix} "))
+                }
+            })
+            .collect();
+        self.apply_preserving_selections(ranges)
+    }
+
+    pub fn surround_selections(&mut self, open: char, close: char) {
+        let mut delta = 0;
+        let mut ranges = Vec::new();
+        let mut after = Vec::new();
+        for selection in &self.selections {
+            let start = selection.start();
+            let end = selection.end();
+            ranges.push((
+                start,
+                end,
+                format!("{open}{}{close}", self.slice(start, end)),
+            ));
+            let inside = delta + open.len_utf8();
+            after.push(Selection {
+                anchor: selection.anchor + inside,
+                head: selection.head + inside,
+            });
+            delta += open.len_utf8() + close.len_utf8();
+        }
+        self.apply_ranges_with_after(ranges, after);
+    }
+
+    fn apply_preserving_selections(&mut self, ranges: Vec<(usize, usize, String)>) -> bool {
+        let mut shift = 0isize;
+        let shifts: Vec<_> = ranges
+            .iter()
+            .map(|(start, end, text)| {
+                shift += text.len() as isize - (end - start) as isize;
+                shift
+            })
+            .collect();
         if ranges.is_empty() {
             return false;
         }
@@ -1109,6 +1199,37 @@ impl Buffer {
             }
         }
         None
+    }
+
+    /// Select the word or grapheme at a mouse hit. Limit the amount of text
+    /// inspected around the hit so a single very long line stays responsive.
+    pub fn selection_at_word(&self, offset: usize) -> Selection {
+        const LIMIT: usize = 32 * 1024;
+        let offset = self.snap_down_char(offset.min(self.len_bytes()));
+        let (start, end) = self
+            .line_content_range(self.line_of_offset(offset))
+            .unwrap();
+        let start = self.snap_up_char(start.max(offset.saturating_sub(LIMIT)));
+        let end = self.snap_down_char(end.min(offset.saturating_add(LIMIT)));
+        let text = self.slice(start, end);
+        let at = offset.min(end) - start;
+        for (index, segment) in text.split_word_bound_indices() {
+            let next = index + segment.len();
+            if at < next || (at == next && next == text.len()) {
+                if segment.chars().any(is_word_char) {
+                    return Selection::range(start + index, start + next);
+                }
+                if let Some((i, grapheme)) = segment
+                    .grapheme_indices(true)
+                    .find(|(i, grapheme)| at < index + i + grapheme.len())
+                {
+                    let begin = start + index + i;
+                    return Selection::range(begin, begin + grapheme.len());
+                }
+                break;
+            }
+        }
+        Selection::caret(offset)
     }
 
     /// First occurrence of `needle` starting at or after `from` whose start
@@ -1867,6 +1988,51 @@ impl Default for Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_word_selection_preserves_unicode_words_and_graphemes() {
+        let buffer = Buffer::from_text("one tiếng, 👋🏽\r\nlast");
+        let text = buffer.text();
+        for (hit, expected) in [("ế", "tiếng"), (",", ","), ("🏽", "👋🏽"), ("ast", "last")]
+        {
+            let selection = buffer.selection_at_word(text.find(hit).unwrap());
+            assert_eq!(buffer.slice(selection.start(), selection.end()), expected);
+        }
+        assert!(buffer
+            .selection_at_word(text.find('\r').unwrap())
+            .is_caret());
+    }
+
+    #[test]
+    fn comment_toggle_and_pair_wrapping_are_individually_undoable() {
+        let mut b = Buffer::from_text("  one\r\n  two");
+        b.set_selection(b.len_bytes(), 0);
+        assert!(b.toggle_line_comments("//"));
+        assert_eq!(b.text(), "  // one\r\n  // two");
+        assert!(b.toggle_line_comments("//"));
+        assert_eq!(b.text(), "  one\r\n  two");
+        assert!(b.undo());
+        assert_eq!(b.text(), "  // one\r\n  // two");
+        assert!(b.undo());
+        assert_eq!(b.selections()[0].anchor, b.len_bytes());
+
+        let mut b = Buffer::from_text("é and β");
+        b.set_selections(vec![Selection::caret(0), Selection { anchor: 9, head: 7 }]);
+        b.surround_selections('(', ')');
+        assert_eq!(b.text(), "()é and (β)");
+        assert_eq!(
+            b.selections(),
+            &[
+                Selection::caret(1),
+                Selection {
+                    anchor: 12,
+                    head: 10
+                }
+            ]
+        );
+        assert!(b.undo());
+        assert_eq!(b.text(), "é and β");
+    }
 
     #[test]
     fn indent_and_unindent_preserve_a_backward_selection() {

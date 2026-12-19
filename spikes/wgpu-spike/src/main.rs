@@ -61,7 +61,7 @@ impl WindowState {
         let physical_size = window.inner_size();
         let scale = window.scale_factor() as f32;
         mark("wgpu:before_instance");
-        let instance = Instance::new(&InstanceDescriptor::default());
+        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
         let adapter = instance.request_adapter(&RequestAdapterOptions::default()).await.unwrap();
         mark("wgpu:adapter_ready");
         let (device, queue) = adapter.request_device(&DeviceDescriptor::default()).await.unwrap();
@@ -91,7 +91,7 @@ impl WindowState {
         let pw = physical_size.width as f32;
         let ph = physical_size.height as f32;
         text_buffer.set_size(&mut font_system, Some(pw), Some(ph));
-        text_buffer.set_text(&mut font_system, SAMPLE, &Attrs::new().family(Family::Monospace), Shaping::Advanced);
+        text_buffer.set_text(&mut font_system, SAMPLE, &Attrs::new().family(Family::Monospace), Shaping::Advanced, None);
         text_buffer.shape_until_scroll(&mut font_system, false);
         mark("wgpu:sample_shaped");
         Self {
@@ -120,7 +120,7 @@ impl WindowState {
 
     fn rebuild(&mut self) {
         let text = self.display_text();
-        self.text_buffer.set_text(&mut self.font_system, &text, &Attrs::new().family(Family::Monospace), Shaping::Advanced);
+        self.text_buffer.set_text(&mut self.font_system, &text, &Attrs::new().family(Family::Monospace), Shaping::Advanced, None);
         self.text_buffer.shape_until_scroll(&mut self.font_system, false);
         self.dirty = false;
     }
@@ -204,8 +204,9 @@ impl winit::application::ApplicationHandler for Application {
                     eprintln!("glyphon prepare error: {e}");
                 }
                 let frame = match state.surface.get_current_texture() {
-                    Ok(f) => f,
-                    Err(e) => { eprintln!("get_current_texture: {e:?}"); return; }
+                    wgpu::CurrentSurfaceTexture::Success(f)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+                    e => { eprintln!("get_current_texture: {e:?}"); return; }
                 };
                 let view = frame.texture.create_view(&TextureViewDescriptor::default());
                 let mut encoder = state.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
@@ -213,10 +214,10 @@ impl winit::application::ApplicationHandler for Application {
                     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                         label: None,
                         color_attachments: &[Some(RenderPassColorAttachment {
-                            view: &view, resolve_target: None,
+                            view: &view, depth_slice: None, resolve_target: None,
                             ops: Operations { load: LoadOp::Clear(wgpu::Color { r: 0.08, g: 0.08, b: 0.10, a: 1.0 }), store: wgpu::StoreOp::Store },
                         })],
-                        depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
+                        depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
                     });
                     let _ = state.text_renderer.render(&state.atlas, &state.viewport, &mut pass);
                 }

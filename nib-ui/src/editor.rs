@@ -1,6 +1,8 @@
 //! Editor window: input handling, per-line shaping cache, scrolling,
 //! open/save, IME preedit overlay, and frame assembly.
 mod chrome;
+mod code_edit;
+mod code_tools;
 pub(crate) mod commands;
 mod file_tree;
 #[cfg(target_os = "macos")]
@@ -8,6 +10,7 @@ mod markdown;
 mod palette;
 mod project;
 mod search_bar;
+mod split;
 mod terminal_panel;
 mod viewport;
 
@@ -131,10 +134,38 @@ impl Label {
         self
     }
 }
+struct TextClick {
+    when: Instant,
+    pos: PhysicalPosition<f64>,
+    count: u8,
+}
+
 struct ColumnGesture {
     anchor: usize,
     origin: PhysicalPosition<f64>,
     definition: bool,
+}
+
+fn multi_click_interval() -> Duration {
+    #[cfg(target_os = "macos")]
+    {
+        Duration::from_secs_f64(objc2_app_kit::NSEvent::doubleClickInterval())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Duration::from_millis(500)
+    }
+}
+
+fn extend_mouse_selection(anchor: Selection, target: Selection) -> Selection {
+    if target.start() < anchor.start() {
+        Selection {
+            anchor: anchor.end(),
+            head: target.start(),
+        }
+    } else {
+        Selection::range(anchor.start(), anchor.end().max(target.end()))
+    }
 }
 
 struct DefinitionRequest {
@@ -188,7 +219,10 @@ fn open_document(path: &Path) -> std::io::Result<(Buffer, bool, Option<&'static 
 }
 
 struct Document {
+    id: u64,
+    generation: u64,
     buffer: Buffer,
+    indent: code_edit::Indentation,
     path: Option<PathBuf>,
     saved_revision: usize,
     file_stamp: Option<safety::FileStamp>,
@@ -210,13 +244,20 @@ impl Document {
         read_only: bool,
         status_error: Option<String>,
     ) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let now = Instant::now();
         Self {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            generation: 0,
             saved_revision: buffer.revision(),
             file_stamp: path
                 .as_deref()
                 .and_then(|path| safety::file_stamp(path).ok()),
             buffer,
+            indent: path
+                .as_deref()
+                .map(code_edit::indentation)
+                .unwrap_or_default(),
             path,
             read_only,
             status_error,
@@ -312,6 +353,7 @@ impl Document {
             self.clear_recovery();
         }
         self.saved_revision = buffer.revision();
+        self.generation = self.generation.wrapping_add(1);
         self.buffer = buffer;
         self.file_stamp = Some(stamp);
         self.read_only = read_only;
@@ -396,6 +438,8 @@ struct Editor {
     palette: Palette,
     sidebar_drag: Option<f32>,
     tree_menu: Option<TreeMenu>,
+    tree_rename: Option<file_tree::TreeRename>,
+    tree_rename_buffer: Option<(String, f32, f32, CbBuffer)>,
     quick_open: Option<QuickOpen>,
     chrome_cache: LabelCache,
     tree_cache: HashMap<usize, CbBuffer>,
@@ -403,6 +447,10 @@ struct Editor {
     #[cfg(target_os = "macos")]
     markdown_preview: Option<markdown::Preview>,
     definition_pending: Option<DefinitionRequest>,
+    code_tools: code_tools::CodeTools,
+    split: Option<split::Split>,
+    brackets: code_edit::BracketHighlight,
+    git: project::GitState,
     event_proxy: EventLoopProxy<Wake>,
     session: Rc<RefCell<Session>>,
     toolbar_menu: Option<ToolbarMenu>,
@@ -418,6 +466,8 @@ struct Editor {
     modifiers_alt: bool,
     cursor_pos: Option<PhysicalPosition<f64>>,
     mouse_down: bool,
+    text_click: Option<TextClick>,
+    mouse_selection: Option<Selection>,
     scrollbar_drag: Option<f32>,
     /// Column-selection anchor. A modifier click is handled on release.
     column_anchor: Option<ColumnGesture>,
@@ -426,6 +476,7 @@ struct Editor {
     // find/replace + goto overlays
     find: FindState,
     find_open: bool,
+    find_focused: bool,
     /// Selection + version captured when the find bar opened, restored on
     /// Esc only if the buffer hasn't changed since.
     find_return: Option<(u64, Vec<Selection>)>,
@@ -492,6 +543,8 @@ impl Editor {
             palette,
             sidebar_drag: None,
             tree_menu: None,
+            tree_rename: None,
+            tree_rename_buffer: None,
             quick_open: None,
             chrome_cache: HashMap::new(),
             tree_cache: HashMap::new(),
@@ -499,6 +552,10 @@ impl Editor {
             #[cfg(target_os = "macos")]
             markdown_preview: None,
             definition_pending: None,
+            code_tools: code_tools::CodeTools::default(),
+            split: None,
+            brackets: code_edit::BracketHighlight::default(),
+            git: project::GitState::default(),
             event_proxy,
             session,
             toolbar_menu: None,
@@ -514,11 +571,14 @@ impl Editor {
             modifiers_alt: false,
             cursor_pos: None,
             mouse_down: false,
+            text_click: None,
+            mouse_selection: None,
             scrollbar_drag: None,
             column_anchor: None,
             column_dragged: false,
             find: FindState::new(),
             find_open: false,
+            find_focused: false,
             find_return: None,
             goto: None,
             blink_on: true,
@@ -596,6 +656,7 @@ impl Editor {
         if let Ok(q) = std::env::var("NIB_FIND") {
             if !q.is_empty() {
                 ed.find_open = true;
+                ed.find_focused = true;
                 ed.find.query = q;
                 let caret = ed.primary_head();
                 ed.find.restart(&ed.tabs.active.buffer, caret);
@@ -715,7 +776,7 @@ impl Editor {
         if self.markdown_preview.is_some() {
             return self.markdown_split_x() - 4.0 * self.scale();
         }
-        self.renderer.width as f32
+        self.split_x().unwrap_or(self.renderer.width as f32)
     }
 
     fn over_preview_divider(&self, pos: PhysicalPosition<f64>) -> bool {
@@ -825,6 +886,7 @@ impl Editor {
             text,
             &Attrs::new().family(Family::SansSerif).weight(weight),
             Shaping::Advanced,
+            None,
         );
         buffer.shape_until_scroll(fs, false);
         buffer
@@ -838,14 +900,27 @@ impl Editor {
         syntax: Option<syntax::Language>,
         theme: Theme,
     ) -> CbBuffer {
+        Self::shape_source_line(fs, text, font_size, line_height, syntax, theme, 8)
+    }
+
+    fn shape_source_line(
+        fs: &mut FontSystem,
+        text: &str,
+        font_size: f32,
+        line_height: f32,
+        syntax: Option<syntax::Language>,
+        theme: Theme,
+        tab_width: u16,
+    ) -> CbBuffer {
         let mut b = CbBuffer::new(fs, Metrics::new(font_size, line_height));
+        b.set_tab_width(fs, tab_width);
         b.set_size(fs, Some(100_000.0), Some(line_height));
         b.set_wrap(fs, Wrap::None);
         let attrs = Attrs::new().family(Family::Monospace);
         if let Some(syntax) = syntax.filter(|_| !text.is_empty() && text.len() <= MAX_SYNTAX_LINE) {
             let spans = syntax::spans(text, syntax, theme);
             if spans.len() == 1 && spans[0].1.is_none() {
-                b.set_text(fs, text, &attrs, Shaping::Advanced);
+                b.set_text(fs, text, &attrs, Shaping::Advanced, None);
             } else {
                 b.set_rich_text(
                     fs,
@@ -861,7 +936,7 @@ impl Editor {
                 );
             }
         } else {
-            b.set_text(fs, text, &attrs, Shaping::Advanced);
+            b.set_text(fs, text, &attrs, Shaping::Advanced, None);
         }
         b.shape_until_scroll(fs, false);
         b
@@ -878,19 +953,21 @@ impl Editor {
         let font_size = self.settings.font_size * self.scale();
         let line_height = self.line_h_px();
         let fs = self.renderer.font_system.as_mut().unwrap();
-        let buffer = Self::shape_line(
+        let buffer = Self::shape_source_line(
             fs,
             &text,
             font_size,
             line_height,
             self.syntax,
             self.settings.theme,
+            self.tabs.active.indent.tab_width as u16,
         );
         self.cache.insert(line, buffer);
     }
 
     fn update_syntax(&mut self) {
         self.cancel_definition();
+        self.reload_indentation();
         self.syntax = if self.tabs.active.read_only {
             None
         } else {
@@ -1011,6 +1088,9 @@ impl Editor {
         self.preedit.clear();
         self.preedit_cache = None;
         self.consume_dirty();
+        if self.find_open && !self.find_focused {
+            self.refresh_find_after_edit();
+        }
         self.tabs.active.last_edit = Instant::now();
         self.blink_on = true;
         self.last_blink = Instant::now();
@@ -1026,7 +1106,7 @@ impl Editor {
 
     fn do_save(&mut self) {
         if self.tabs.active.read_only {
-            self.tabs.active.status_error = Some("binary files are read-only".into());
+            self.window.request_redraw();
             return;
         }
         if let Some(p) = self
@@ -1082,6 +1162,7 @@ impl Editor {
                     {
                         self.refresh_tree(None);
                     }
+                    self.refresh_git_gutter();
                     mark("nib:saved");
                 }
                 Err(e) => self.tabs.active.status_error = Some(format!("save failed: {e}")),
@@ -1149,8 +1230,7 @@ impl Editor {
         self.toolbar_menu = None;
         self.recent_picker = None;
         if mode == SearchMode::Text {
-            self.find_open = false;
-            self.goto = None;
+            self.close_find();
         }
         self.quick_open = if self.quick_open.as_ref().is_some_and(|picker| {
             picker.mode == mode || (mode == SearchMode::Commands && picker.searching_commands())
@@ -1164,6 +1244,7 @@ impl Editor {
             };
             Some(match mode {
                 SearchMode::Commands => QuickOpen::commands(ToolbarMenu::commands()),
+                SearchMode::Items => unreachable!(),
                 SearchMode::Files => {
                     let roots = self.workspace_roots();
                     let session = self.session.borrow();
@@ -1258,6 +1339,10 @@ impl Editor {
             return;
         };
         self.quick_open = None;
+        if let Some(item) = result.item {
+            self.menu_cache.clear();
+            return self.choose_code_item(item);
+        }
         if let Some(command) = result.command {
             self.menu_cache.clear();
             self.run_action(command);
@@ -1408,6 +1493,7 @@ impl Editor {
             let tree_w = self.tree_width();
             let button = TAB_BUTTON_W * s;
             let (count, _, overflow) = self.tab_layout();
+            self.layout_visible_tabs();
             if x < tree_w {
                 self.pick_folder(false);
             } else if x >= w - button {
@@ -1438,7 +1524,20 @@ impl Editor {
         if self.click_terminal(pos) {
             return true;
         }
+        if self.menu_size().1 == 0.0
+            && self.split_x().is_some_and(|split| x >= split)
+            && y >= self.editor_top()
+            && y < self.editor_bottom()
+        {
+            self.swap_split();
+            return true;
+        }
         if self.in_code_view(pos) {
+            self.find_focused = false;
+            self.find_return = None;
+            if self.goto.take().is_some() {
+                self.clamp_scroll();
+            }
             self.terminal.focused = false;
             self.terminal.clear_selection();
             self.preedit.clear();
@@ -1536,17 +1635,15 @@ impl Editor {
             self.paste_terminal(&text);
             return;
         }
+        if self.insert_code_prompt(&text) {
+            self.window.request_redraw();
+            return;
+        }
         if let Some(picker) = &mut self.quick_open {
-            picker
-                .query
-                .extend(text.chars().take_while(|ch| !ch.is_control()));
-            picker.filter();
+            picker.insert_text(&text);
             self.menu_cache.clear();
-        } else if self.find_open {
-            for ch in text.chars().take_while(|ch| !ch.is_control()) {
-                self.find.push_char(ch);
-            }
-            self.refresh_find_after_edit();
+        } else if self.find_focused {
+            self.insert_find_text(&text);
         } else if !self.tabs.active.read_only && self.goto.is_none() {
             self.tabs.active.buffer.insert_str(&text);
             self.post_edit();
@@ -1590,7 +1687,9 @@ impl Editor {
     fn reset_document_ui(&mut self) {
         self.terminal.focused = false;
         self.update_syntax();
+        self.refresh_git_gutter();
         self.find_open = false;
+        self.find_focused = false;
         self.find = FindState::new();
         self.find_return = None;
         self.goto = None;
@@ -1598,6 +1697,8 @@ impl Editor {
         self.preedit_cache = None;
         self.close_menus();
         self.mouse_down = false;
+        self.text_click = None;
+        self.mouse_selection = None;
         self.scrollbar_drag = None;
         self.column_anchor = None;
         self.blink_on = true;
@@ -1614,6 +1715,7 @@ impl Editor {
         if index == self.tabs.index || index >= self.tabs.len() {
             return;
         }
+        self.adjust_split_before_tab_change(index);
         self.park_document();
         self.tabs.select(index);
         self.reset_document_ui();
@@ -1635,7 +1737,9 @@ impl Editor {
     fn close_tab(&mut self, index: usize) {
         self.cancel_definition();
         if index != self.tabs.index && !self.tabs.get(index).is_modified() {
+            self.close_split_for_tab(index);
             self.tabs.remove(index);
+            self.drop_invalid_split();
             self.reveal_active_tab();
             self.window.request_redraw();
             return;
@@ -1646,7 +1750,9 @@ impl Editor {
         }
         self.tabs.active.clear_recovery();
         self.remember_position();
+        self.close_split_for_tab(index);
         self.tabs.remove(index);
+        self.drop_invalid_split();
         self.reset_document_ui();
         self.check_external_change();
         self.save_session();
@@ -2020,36 +2126,43 @@ impl Editor {
 
     fn open_find(&mut self, replace_mode: bool) {
         self.terminal.focused = false;
-        if !self.find_open {
+        self.goto = None;
+        self.preedit.clear();
+        if !self.find_focused {
             self.find_return = Some((
                 self.tabs.active.buffer.version(),
                 self.tabs.active.buffer.selections().to_vec(),
             ));
         }
-        self.find_open = true;
         self.find.replace_mode = replace_mode && !self.tabs.active.read_only;
         self.find.focus = Field::Query;
-        // Seed the query from a single-line selection, like Sublime.
-        if let [sel] = self.tabs.active.buffer.selections() {
-            if !sel.is_caret() {
-                let text = self.tabs.active.buffer.slice(sel.start(), sel.end());
-                if !text.is_empty()
-                    && text.len() <= 500
-                    && !text.contains('\n')
-                    && !text.contains('\r')
-                {
-                    self.find.query = text;
+        self.find.select_all = true;
+        // Seed Find from a single-line document selection on first entry.
+        if !self.find_open {
+            if let [sel] = self.tabs.active.buffer.selections() {
+                if (1..=500).contains(&sel.len()) {
+                    let text = self.tabs.active.buffer.slice(sel.start(), sel.end());
+                    if !text.contains(['\n', '\r']) {
+                        self.find.query = text;
+                    }
                 }
             }
         }
-        let caret = self.primary_head();
-        self.find.restart(&self.tabs.active.buffer, caret);
+        if !self.find_open {
+            self.refresh_find_after_edit();
+        }
+        self.find_open = true;
+        self.find_focused = true;
         self.ensure_cursor_visible();
         self.window.request_redraw();
     }
 
     fn close_find(&mut self) {
+        if !self.find_open && self.goto.is_none() {
+            return;
+        }
         self.find_open = false;
+        self.find_focused = false;
         self.find.cancel_request();
         if let Some((version, sels)) = self.find_return.take() {
             if version == self.tabs.active.buffer.version() {
@@ -2073,7 +2186,9 @@ impl Editor {
     /// ⌘G/⌘⇧G from normal mode: open the bar and jump to the current match
     /// (index 0 is already the first match at/after the caret).
     fn start_find_existing(&mut self, forward: bool) {
-        self.open_find(false);
+        if !self.find_open {
+            self.open_find(false);
+        }
         self.find_advance(forward);
     }
 
@@ -2116,8 +2231,14 @@ impl Editor {
                 return;
             }
             Key::Named(NamedKey::Backspace) => {
-                self.find.pop_char();
-                self.refresh_find_after_edit();
+                if std::mem::take(&mut self.find.select_all) {
+                    self.find.field_mut().clear();
+                } else {
+                    self.find.field_mut().pop();
+                }
+                if self.find.focus == Field::Query {
+                    self.refresh_find_after_edit();
+                }
                 self.window.request_redraw();
                 return;
             }
@@ -2132,25 +2253,60 @@ impl Editor {
                         // Re-focus the query field (Sublime behavior) rather
                         // than closing the bar.
                         self.find.focus = Field::Query;
+                        self.find.select_all = true;
                         self.window.request_redraw();
                         return;
                     }
-                    "g" => return self.find_advance(true),
-                    "G" => return self.find_advance(false),
+                    "a" | "A" => {
+                        self.find.select_all = true;
+                        self.window.request_redraw();
+                        return;
+                    }
+                    "c" | "C" | "x" | "X" if self.find.select_all => {
+                        let text = self.find.field_mut().clone();
+                        if !text.is_empty() {
+                            match self
+                                .clipboard()
+                                .and_then(|clipboard| clipboard.set_text(text))
+                            {
+                                Ok(()) if s.eq_ignore_ascii_case("x") => {
+                                    self.find.select_all = false;
+                                    self.find.field_mut().clear();
+                                    if self.find.focus == Field::Query {
+                                        self.refresh_find_after_edit();
+                                    }
+                                    self.window.request_redraw();
+                                }
+                                Ok(()) => {}
+                                Err(error) => self.clipboard_error(error),
+                            }
+                        }
+                        return;
+                    }
+                    "g" | "G" => return self.find_advance(!shift),
                     _ => {}
                 }
             }
             return; // swallow other shortcuts while the bar owns the keyboard
         }
-        if let Some(t) = ev.text.as_deref() {
-            if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
-                for c in t.chars() {
-                    self.find.push_char(c);
-                }
-                self.refresh_find_after_edit();
-                self.window.request_redraw();
-            }
+        if let Some(text) = ev.text.as_deref() {
+            self.insert_find_text(text);
         }
+    }
+
+    fn insert_find_text(&mut self, text: &str) {
+        let line = text.split(char::is_control).next().unwrap_or_default();
+        if line.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.find.select_all) {
+            self.find.field_mut().clear();
+        }
+        self.find.field_mut().push_str(line);
+        if self.find.focus == Field::Query {
+            self.refresh_find_after_edit();
+        }
+        self.window.request_redraw();
     }
 
     fn handle_goto_key(&mut self, ev: KeyEvent) {
@@ -2276,8 +2432,10 @@ impl Editor {
 
     fn open_goto(&mut self) {
         self.terminal.focused = false;
-        self.find_open = false;
-        self.find.cancel_request();
+        if self.find_open {
+            self.close_find();
+        }
+        self.preedit.clear();
         self.goto = Some(String::new());
         self.window.request_redraw();
     }
@@ -2483,6 +2641,77 @@ impl Editor {
         Some(if d_up < d_down { up } else { down })
     }
 
+    fn begin_text_selection(
+        &mut self,
+        pos: PhysicalPosition<f64>,
+        offset: usize,
+        previous_click: Option<TextClick>,
+    ) {
+        let (anchor, selection) = if self.modifiers_shift {
+            let anchor = self
+                .tabs
+                .active
+                .buffer
+                .selections()
+                .first()
+                .map_or(offset, |s| s.anchor);
+            (
+                Selection::caret(anchor),
+                Selection {
+                    anchor,
+                    head: offset,
+                },
+            )
+        } else {
+            let now = Instant::now();
+            let count = previous_click
+                .filter(|click| {
+                    click.count < 3
+                        && now.duration_since(click.when) <= multi_click_interval()
+                        && (pos.x - click.pos.x).hypot(pos.y - click.pos.y)
+                            <= 4.0 * f64::from(self.scale())
+                })
+                .map_or(1, |click| click.count + 1);
+            self.text_click = Some(TextClick {
+                when: now,
+                pos,
+                count,
+            });
+            let selection = if count == 1 {
+                Selection::caret(offset)
+            } else {
+                self.text_selection_at(pos, count)
+                    .unwrap_or_else(|| Selection::caret(offset))
+            };
+            (selection, selection)
+        };
+        self.mouse_selection = Some(anchor);
+        self.tabs
+            .active
+            .buffer
+            .set_selection(selection.anchor, selection.head);
+        self.after_cursor_move();
+    }
+
+    fn text_selection_at(&mut self, pos: PhysicalPosition<f64>, clicks: u8) -> Option<Selection> {
+        if clicks == 1 {
+            return self.selection_from_point(pos).map(Selection::caret);
+        }
+        let (line, x) = self.point_in_line(pos)?;
+        let buffer = &self.tabs.active.buffer;
+        let Some((start, end)) = buffer.line_content_range(line) else {
+            return Some(Selection::caret(buffer.len_bytes()));
+        };
+        if clicks == 3 {
+            let next = buffer
+                .line_content_range(line + 1)
+                .map_or(end, |(start, _)| start);
+            return Some(Selection::range(start, next));
+        }
+        let offset = self.offset_for_x(line, (x + self.tabs.active.scroll_x_px).max(0.0));
+        Some(buffer.selection_at_word(offset))
+    }
+
     fn definition_from_point(&mut self, pos: PhysicalPosition<f64>) -> bool {
         let Some((line, x)) = self.point_in_line(pos) else {
             return false;
@@ -2525,6 +2754,10 @@ impl Editor {
                 let scale_changed = self.renderer.scale != self.window.scale_factor() as f32;
                 self.renderer.scale = self.window.scale_factor() as f32;
                 self.renderer.resize(size.width, size.height);
+                if self.terminal.focused && self.terminal_bounds().is_none() {
+                    self.terminal.focused = false;
+                    self.preedit.clear();
+                }
                 self.reveal_active_tab();
                 self.clamp_scroll();
                 self.menu_cache.clear();
@@ -2543,6 +2776,7 @@ impl Editor {
             WindowEvent::Focused(true) => {
                 self.refresh_branch();
                 self.check_external_change();
+                self.refresh_git_gutter();
                 if self.focused_ms.is_none() {
                     self.focused_ms = Some(elapsed_ms());
                     mark("nib:window_focused");
@@ -2550,6 +2784,7 @@ impl Editor {
                 self.window.request_redraw();
             }
             WindowEvent::Focused(false) => {
+                self.force_commit_tree_rename();
                 self.terminal.drag = None;
                 self.terminal.finish_selection();
                 #[cfg(target_os = "macos")]
@@ -2563,6 +2798,8 @@ impl Editor {
                 self.tree_menu = None;
                 self.window.request_redraw();
                 self.mouse_down = false;
+                self.text_click = None;
+                self.mouse_selection = None;
                 self.column_anchor = None;
                 self.scrollbar_drag = None;
             }
@@ -2587,6 +2824,9 @@ impl Editor {
                     .clamp(TERMINAL_H, available.max(TERMINAL_H));
                     self.clamp_scroll();
                     self.window.request_redraw();
+                    return;
+                }
+                if self.drag_tree_rename(position) {
                     return;
                 }
                 if self.drag_terminal_selection(position) {
@@ -2675,16 +2915,14 @@ impl Editor {
                             self.last_blink = Instant::now();
                             self.window.request_redraw();
                         }
-                    } else if let Some(offset) = self.selection_from_point(position) {
-                        let anchor = self
-                            .tabs
-                            .active
-                            .buffer
-                            .selections()
-                            .first()
-                            .map(|s| s.anchor)
-                            .unwrap_or(offset);
-                        self.tabs.active.buffer.set_selection(anchor, offset);
+                    } else if let Some(anchor) = self.mouse_selection {
+                        let clicks = self.text_click.as_ref().map_or(1, |click| click.count);
+                        let Some(target) = self.text_selection_at(position, clicks) else {
+                            return;
+                        };
+                        let selection = extend_mouse_selection(anchor, target);
+                        let buffer = &mut self.tabs.active.buffer;
+                        buffer.set_selection(selection.anchor, selection.head);
                         self.blink_on = true;
                         self.last_blink = Instant::now();
                         self.window.request_redraw();
@@ -2707,7 +2945,14 @@ impl Editor {
             } => match state {
                 ElementState::Pressed => {
                     self.cancel_definition();
+                    let previous_click = self.text_click.take();
                     if let Some(pos) = self.cursor_pos {
+                        if self.tree_rename.is_some() {
+                            if self.click_tree_rename(pos) {
+                                return;
+                            }
+                            self.force_commit_tree_rename();
+                        }
                         if self.click_tree_menu(pos)
                             || (cfg!(target_os = "macos")
                                 && self.modifiers_control
@@ -2742,7 +2987,10 @@ impl Editor {
                         if self.click_chrome(pos) || self.click_tree(pos) {
                             return;
                         }
-                        if pos.x as f32 >= self.editor_right() - SCROLLBAR_W * self.scale() {
+                        if (pos.x as f32) >= self.editor_right() - SCROLLBAR_W * self.scale()
+                            && (pos.y as f32) >= self.editor_top()
+                            && (pos.y as f32) < self.editor_bottom()
+                        {
                             if let Some((top, height)) = self.scrollbar() {
                                 let relative = pos.y as f32 - top;
                                 let offset = if (0.0..height).contains(&relative) {
@@ -2755,8 +3003,11 @@ impl Editor {
                             }
                             return;
                         }
-                        self.mouse_down = true;
-                        if let Some(offset) = self.selection_from_point(pos) {
+                        if self.in_code_view(pos) {
+                            let Some(offset) = self.selection_from_point(pos) else {
+                                return;
+                            };
+                            self.mouse_down = true;
                             if self.modifiers_super || self.modifiers_control || self.modifiers_alt
                             {
                                 // A modifier drag builds a column.
@@ -2767,16 +3018,13 @@ impl Editor {
                                 });
                                 self.column_dragged = false;
                             } else {
-                                self.column_anchor = None;
-                                self.tabs.active.buffer.set_selection(offset, offset);
-                                self.blink_on = true;
-                                self.last_blink = Instant::now();
-                                self.window.request_redraw();
+                                self.begin_text_selection(pos, offset, previous_click);
                             }
                         }
                     }
                 }
                 ElementState::Released => {
+                    self.end_tree_rename_drag();
                     self.terminal.drag = None;
                     self.terminal.finish_selection();
                     #[cfg(target_os = "macos")]
@@ -2788,6 +3036,7 @@ impl Editor {
                         self.window.request_redraw();
                     }
                     self.mouse_down = false;
+                    self.mouse_selection = None;
                     self.scrollbar_drag = None;
                     if let Some(gesture) = self.column_anchor.take() {
                         if !self.column_dragged {
@@ -2808,19 +3057,24 @@ impl Editor {
                 {
                     return;
                 }
-                if self
-                    .cursor_pos
-                    .is_some_and(|pos| pos.x as f32 >= self.editor_right())
-                {
-                    return;
-                }
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => {
                         (x * 3.0 * self.line_h_px(), y * 3.0 * self.line_h_px())
                     }
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
                 };
+                if self.cursor_pos.is_some_and(|pos| {
+                    self.split_x().is_some_and(|split| pos.x as f32 >= split)
+                        && pos.y as f32 >= self.editor_top()
+                        && (pos.y as f32) < self.editor_bottom()
+                }) && self.scroll_split(dy)
+                {
+                    return;
+                }
                 let over_tree = self.cursor_pos.is_some_and(|pos| self.in_tree(pos));
+                if over_tree {
+                    self.force_commit_tree_rename();
+                }
                 if self.cursor_pos.is_some_and(|pos| self.in_terminal(pos)) {
                     self.scroll_terminal(dy);
                     return;
@@ -2864,6 +3118,7 @@ impl Editor {
                     }
                     self.cancel_definition();
                     self.pending_input_start = Some(Instant::now());
+                    self.text_click = None;
                     self.handle_key(ev);
                 }
             }
@@ -2871,14 +3126,22 @@ impl Editor {
             WindowEvent::Ime(ime) => match ime {
                 Ime::Commit(s) => {
                     mark("nib:ime_commit");
+                    if self.tree_rename.is_some() {
+                        self.preedit.clear();
+                        self.insert_tree_rename_text(&s);
+                        return;
+                    }
                     if self.terminal_active() {
                         self.preedit.clear();
                         self.write_terminal(s.into_bytes());
                         return;
                     }
+                    if self.insert_code_prompt(&s) {
+                        self.window.request_redraw();
+                        return;
+                    }
                     if let Some(picker) = &mut self.quick_open {
-                        picker.query.push_str(&s);
-                        picker.filter();
+                        picker.insert_text(&s);
                         self.menu_cache.clear();
                         self.window.request_redraw();
                         return;
@@ -2889,26 +3152,23 @@ impl Editor {
                     {
                         return;
                     }
-                    if self.find_open {
-                        // IME works in the find field too (v1: no inline
-                        // preedit there; commit only).
-                        for c in s.chars() {
-                            self.find.push_char(c);
-                        }
-                        self.refresh_find_after_edit();
-                        self.window.request_redraw();
+                    if self.find_focused {
+                        self.insert_find_text(&s);
                     } else if !self.tabs.active.read_only {
                         self.tabs.active.buffer.insert_str(&s);
                         self.post_edit();
                     }
                 }
                 Ime::Preedit(s, _) => {
+                    if self.tree_rename.is_some() {
+                        return; // commit-only, like the find bar
+                    }
                     if self.terminal_active() {
                         self.preedit = s;
                         self.window.request_redraw();
                         return;
                     }
-                    if self.find_open
+                    if self.find_focused
                         || self.goto.is_some()
                         || self.recent_picker.is_some()
                         || self.quick_open.is_some()
@@ -2941,6 +3201,24 @@ impl Editor {
     }
 
     fn handle_key(&mut self, ev: KeyEvent) {
+        if self.handle_tree_rename_key(&ev) {
+            return;
+        }
+        if self.code_tools_prompt_active() {
+            let primary = if cfg!(target_os = "macos") {
+                self.modifiers_super
+            } else {
+                self.modifiers_control
+            };
+            if primary
+                && matches!(&ev.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("v"))
+            {
+                self.paste();
+            } else {
+                self.handle_code_prompt(&ev);
+            }
+            return;
+        }
         if self.modifiers_control && ev.physical_key == PhysicalKey::Code(KeyCode::Backquote) {
             if !ev.repeat {
                 if self.modifiers_shift {
@@ -3041,6 +3319,9 @@ impl Editor {
                 }
             }
         }
+        if self.handle_project_search_key(&ev) {
+            return;
+        }
         if let Some(picker) = &mut self.quick_open {
             let previous_start = picker.visible_start();
             let mut query_changed = false;
@@ -3128,8 +3409,17 @@ impl Editor {
         if self.goto.is_some() {
             return self.handle_goto_key(ev);
         }
-        if self.find_open {
+        if self.find_focused {
             return self.handle_find_key(ev);
+        }
+        if self.find_open && ev.logical_key == Key::Named(NamedKey::Escape) {
+            return self.close_find();
+        }
+        if self.modifiers_control
+            && !self.modifiers_alt
+            && ev.physical_key == PhysicalKey::Code(KeyCode::Space)
+        {
+            return self.run_action(commands::Command::Completion);
         }
         let extend = self.modifiers_shift;
 
@@ -3142,9 +3432,9 @@ impl Editor {
             }
             if let Key::Character(s) = &ev.logical_key {
                 match s.as_ref() {
+                    "/" => return self.toggle_comment(),
                     "f" | "F" => return self.open_find(false),
-                    "g" => return self.start_find_existing(true),
-                    "G" => return self.start_find_existing(false),
+                    "g" | "G" => return self.start_find_existing(!extend),
                     "l" | "L" => return self.open_goto(),
                     "c" | "C" => return self.copy_selection(false),
                     "x" | "X" if !self.tabs.active.read_only => return self.copy_selection(true),
@@ -3259,11 +3549,16 @@ impl Editor {
                         .iter()
                         .any(|selection| !selection.is_caret())
                 {
-                    if self.tabs.active.buffer.indent_lines(extend) {
+                    let doc = &mut self.tabs.active;
+                    if doc
+                        .buffer
+                        .indent_lines_with(extend, &doc.indent.unit, doc.indent.width)
+                    {
                         self.post_edit();
                     }
                 } else {
-                    self.tabs.active.buffer.insert_char('\t');
+                    let doc = &mut self.tabs.active;
+                    doc.buffer.insert_str(&doc.indent.unit);
                     self.post_edit();
                 }
             }
@@ -3370,8 +3665,7 @@ impl Editor {
                             // also arrives via Ime::Commit (winit on macOS
                             // sends one or the other; commit wins ties).
                             if self.preedit.is_empty() {
-                                self.tabs.active.buffer.insert_str(t);
-                                self.post_edit();
+                                self.type_code(t);
                             }
                         }
                     }
@@ -3381,6 +3675,7 @@ impl Editor {
     }
 
     fn after_cursor_move(&mut self) {
+        self.invalidate_code_tool_caret();
         self.preedit.clear();
         self.preedit_cache = None;
         self.blink_on = true;
@@ -3401,6 +3696,10 @@ pub enum Wake {
     ShowSettings,
     DefinitionReady(WindowId),
     QuickOpenReady(WindowId),
+    CodeToolsReady(WindowId),
+    CodeEditsReady(WindowId),
+    GitGutter(WindowId, u64, Vec<(usize, usize, bool)>),
+    GitChanges(WindowId, Vec<(PathBuf, String)>),
     TerminalReady(WindowId, u64),
     #[cfg(target_os = "macos")]
     ToggleMarkdownPreview(WindowId),
@@ -3597,6 +3896,7 @@ impl ApplicationHandler<Wake> for App {
             #[cfg(target_os = "macos")]
             Wake::ToggleMarkdownPreview(id) => {
                 if let Some(editor) = self.editor(id) {
+                    editor.split = None;
                     editor.toggle_markdown_preview();
                 }
             }
@@ -3623,6 +3923,26 @@ impl ApplicationHandler<Wake> for App {
                 {
                     editor.branch = branch;
                     editor.window.request_redraw();
+                }
+            }
+            Wake::GitGutter(id, generation, hunks) => {
+                if let Some(editor) = self.editor(id) {
+                    editor.set_git_gutter(generation, hunks);
+                }
+            }
+            Wake::GitChanges(id, changes) => {
+                if let Some(editor) = self.editor(id) {
+                    editor.display_git_changes(changes);
+                }
+            }
+            Wake::CodeEditsReady(id) => {
+                if let Some(editor) = self.editor(id) {
+                    editor.poll_code_edits();
+                }
+            }
+            Wake::CodeToolsReady(id) => {
+                if let Some(editor) = self.editor(id) {
+                    editor.poll_code_tools();
                 }
             }
             Wake::QuickOpenReady(id) => {
@@ -3679,15 +3999,23 @@ impl ApplicationHandler<Wake> for App {
             if let Some(deadline) = editor.poll_markdown_preview(now) {
                 next_blink = next_blink.min(deadline);
             }
-            let doc = &editor.tabs.active;
-            if doc.needs_recovery()
-                && doc.last_edit.elapsed() >= Duration::from_secs(1)
-                && doc.last_recovery.elapsed() >= Duration::from_secs(1)
-                && editor.save_recovery()
-            {
+            editor.refresh_git_if_idle(now);
+            let recovery_due = |doc: &Document| {
+                doc.needs_recovery()
+                    && doc.last_edit.elapsed() >= Duration::from_secs(1)
+                    && doc.last_recovery.elapsed() >= Duration::from_secs(1)
+            };
+            if recovery_due(&editor.tabs.active) && editor.save_recovery() {
                 editor.remember_position();
                 if let Err(err) = self.session.borrow().write() {
                     eprintln!("could not save session: {err}");
+                }
+            }
+            if let Some(index) = (0..editor.tabs.len())
+                .find(|&index| index != editor.tabs.index && recovery_due(editor.tabs.get(index)))
+            {
+                if let Err(err) = editor.tabs.get_mut(index).save_recovery() {
+                    eprintln!("could not save recovery snapshot: {err}");
                 }
             }
             if editor.last_blink.elapsed() >= BLINK {
@@ -3729,6 +4057,23 @@ pub fn run(initial_path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_range_drag_keeps_the_first_word_and_tracks_direction() {
+        let anchor = Selection::range(10, 14);
+        assert_eq!(
+            extend_mouse_selection(anchor, Selection::range(3, 7)),
+            Selection {
+                anchor: 14,
+                head: 3
+            }
+        );
+        assert_eq!(
+            extend_mouse_selection(anchor, Selection::range(17, 22)),
+            Selection::range(10, 22)
+        );
+        assert_eq!(extend_mouse_selection(anchor, Selection::caret(12)), anchor);
+    }
 
     #[test]
     fn recovery_writes_only_when_the_snapshot_changes() -> std::io::Result<()> {

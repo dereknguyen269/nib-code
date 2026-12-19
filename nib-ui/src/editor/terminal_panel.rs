@@ -287,7 +287,7 @@ impl Editor {
             && self.terminal_bounds().is_some()
             && self.menu_size().1 == 0.0
             && self.tree_menu.is_none()
-            && !self.find_open
+            && !self.find_focused
             && self.goto.is_none()
     }
 
@@ -331,8 +331,7 @@ impl Editor {
         self.preedit.clear();
         if self.terminal_open {
             self.close_menus();
-            self.find_open = false;
-            self.goto = None;
+            self.close_find();
             if self.terminal.sessions.is_empty() {
                 self.new_terminal();
             }
@@ -343,8 +342,7 @@ impl Editor {
 
     pub(super) fn new_terminal(&mut self) {
         self.close_menus();
-        self.find_open = false;
-        self.goto = None;
+        self.close_find();
         self.preedit.clear();
         self.terminal_open = true;
         self.terminal.focused = true;
@@ -473,7 +471,8 @@ impl Editor {
         }
         self.terminal.focused = true;
         self.preedit.clear();
-        self.find_open = false;
+        self.find_focused = false;
+        self.find_return = None;
         self.goto = None;
         if let Some(buttons) = self.terminal_buttons() {
             if let Some((control, _)) = buttons
@@ -935,9 +934,15 @@ fn tab_close(tab: Bounds, scale: f32) -> Bounds {
 }
 
 fn shape_row(fs: &mut FontSystem, row: &[vt100::Cell], scale: f32) -> CbBuffer {
-    let mut buffer = CbBuffer::new(fs, Metrics::new(FONT_SIZE * scale, ROW_HEIGHT * scale));
+    let font_size = FONT_SIZE * scale;
+    let mut buffer = CbBuffer::new(fs, Metrics::new(font_size, ROW_HEIGHT * scale));
     buffer.set_wrap(fs, Wrap::None);
-    buffer.set_monospace_width(fs, Some(CELL_WIDTH * scale));
+    // cosmic-text rounds monospace advances to a whole number of em widths
+    // per font size, which at fractional scales would drift off the
+    // CELL_WIDTH grid; pre-scale the request so the rounded advance lands
+    // exactly on it.
+    let cell = CELL_WIDTH * scale;
+    buffer.set_monospace_width(fs, Some(cell * font_size / font_size.round()));
     let attrs = Attrs::new().family(Family::Name("JetBrains Mono"));
     buffer.set_rich_text(
         fs,

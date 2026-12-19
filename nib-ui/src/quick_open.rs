@@ -20,6 +20,7 @@ pub enum Mode {
     Functions,
     Commands,
     Text,
+    Items,
 }
 
 #[derive(Clone)]
@@ -29,6 +30,14 @@ pub struct SearchResult {
     pub function: Option<Function>,
     pub command: Option<Command>,
     pub text_match: Option<(nib_core::Match, String)>,
+    pub replacement: Option<ReplacementPreview>,
+    pub item: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct ReplacementPreview {
+    pub text: String,
+    pub source: Arc<str>,
 }
 
 struct Entry {
@@ -47,11 +56,23 @@ pub struct QuickOpen {
     commands: Vec<Entry>,
     limited: bool,
     text_search: Option<TextSearch>,
+    pub regex: bool,
+    pub case_sensitive: bool,
+    pub replacement_input: Option<String>,
+    pub previewing: bool,
+    pub search_error: bool,
+}
+
+#[derive(Default)]
+struct TextOptions {
+    regex: bool,
+    case_sensitive: bool,
+    replacement: Option<String>,
 }
 
 struct TextSearch {
-    requests: mpsc::Sender<(usize, String)>,
-    results: Receiver<(usize, Vec<SearchResult>, bool)>,
+    requests: mpsc::Sender<(usize, String, TextOptions)>,
+    results: Receiver<(usize, Vec<SearchResult>, bool, bool)>,
     generation: Arc<AtomicUsize>,
     searching: bool,
 }
@@ -68,7 +89,7 @@ impl QuickOpen {
         open: impl FnOnce() -> HashMap<PathBuf, Option<String>> + Send + 'static,
         ready: impl Fn() + Send + 'static,
     ) -> Self {
-        let (requests, queries) = mpsc::channel::<(usize, String)>();
+        let (requests, queries) = mpsc::channel::<(usize, String, TextOptions)>();
         let (sender, results) = mpsc::channel();
         let generation = Arc::new(AtomicUsize::new(0));
         let current = generation.clone();
@@ -88,11 +109,37 @@ impl QuickOpen {
                 while let Ok(newer) = queries.try_recv() {
                     request = newer;
                 }
-                let (id, query) = request;
+                let (id, query, options) = request;
                 let cancelled = || current.load(Ordering::Relaxed) != id;
-                let (matches, truncated) = scan_text(&roots, &paths, &open, &query, cancelled);
+                let pattern = text_pattern(&query, &options);
+                let invalid = pattern.is_err();
+                let (matches, truncated) = match pattern {
+                    Ok(pattern) if !query.is_empty() => scan_text_matches(
+                        &roots,
+                        &paths,
+                        &open,
+                        &pattern,
+                        options
+                            .replacement
+                            .as_deref()
+                            .map(|r| {
+                                if options.regex {
+                                    r.to_owned()
+                                } else {
+                                    r.replace('$', "$$")
+                                }
+                            })
+                            .as_deref(),
+                        TEXT_BYTE_LIMIT,
+                        cancelled,
+                    ),
+                    _ => (Vec::new(), false),
+                };
                 if !cancelled() {
-                    if sender.send((id, matches, limited || truncated)).is_err() {
+                    if sender
+                        .send((id, matches, limited || truncated, invalid))
+                        .is_err()
+                    {
                         break;
                     }
                     ready();
@@ -178,9 +225,38 @@ impl QuickOpen {
             commands: Vec::new(),
             limited: false,
             text_search: None,
+            regex: false,
+            case_sensitive: false,
+            replacement_input: None,
+            previewing: false,
+            search_error: false,
         };
         picker.filter();
         picker
+    }
+
+    pub fn items(labels: impl IntoIterator<Item = String>) -> Self {
+        Self::with_entries(
+            Mode::Items,
+            labels
+                .into_iter()
+                .enumerate()
+                .map(|(index, label)| Entry {
+                    name: label.to_lowercase(),
+                    searchable: String::new(),
+                    result: SearchResult {
+                        path: PathBuf::new(),
+                        label,
+                        function: None,
+                        command: None,
+                        text_match: None,
+                        replacement: None,
+                        item: Some(index),
+                    },
+                })
+                .collect(),
+            None,
+        )
     }
 
     pub fn commands(commands: impl Iterator<Item = Command>) -> Self {
@@ -203,6 +279,8 @@ impl QuickOpen {
                         function: None,
                         command: Some(command),
                         text_match: None,
+                        replacement: None,
+                        item: None,
                     },
                 }
             })
@@ -216,10 +294,11 @@ impl QuickOpen {
     pub fn poll(&mut self) -> bool {
         if let Some(search) = &mut self.text_search {
             let mut changed = false;
-            while let Ok((id, results, limited)) = search.results.try_recv() {
+            while let Ok((id, results, limited, invalid)) = search.results.try_recv() {
                 if id == search.generation.load(Ordering::Relaxed) {
                     self.results = results;
                     self.limited = limited;
+                    self.search_error = invalid;
                     self.selected = 0;
                     search.searching = false;
                     changed = true;
@@ -247,7 +326,9 @@ impl QuickOpen {
 
     pub fn empty_label(&self) -> &str {
         if let Some(search) = &self.text_search {
-            return if self.query.is_empty() {
+            return if self.search_error {
+                "Invalid project search expression"
+            } else if self.query.is_empty() {
                 "Type a keyword to search project contents"
             } else if search.searching {
                 "Searching project contents…"
@@ -263,7 +344,7 @@ impl QuickOpen {
                 Mode::Files => "Scanning workspace…",
                 Mode::Functions => "Scanning for functions…",
                 Mode::Commands => "No matching commands",
-                Mode::Text => unreachable!(),
+                Mode::Text | Mode::Items => unreachable!(),
             }
         } else {
             match (self.mode, self.query.trim().is_empty()) {
@@ -273,8 +354,32 @@ impl QuickOpen {
                 (Mode::Functions, false) => "No matching functions",
                 (Mode::Commands, _) => "No matching commands",
                 (Mode::Text, _) => unreachable!(),
+                (Mode::Items, _) => "No matching results",
             }
         }
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        if self.mode == Mode::Text && self.previewing {
+            return;
+        }
+        if let Some(input) = &mut self.replacement_input {
+            input.extend(
+                text.chars()
+                    .take_while(|ch| !ch.is_control())
+                    .take(256usize.saturating_sub(input.chars().count())),
+            );
+        } else {
+            self.query
+                .extend(text.chars().take_while(|ch| !ch.is_control()));
+            self.filter();
+        }
+    }
+
+    pub fn search_pending(&self) -> bool {
+        self.text_search
+            .as_ref()
+            .is_some_and(|search| search.searching)
     }
 
     pub fn limited(&self) -> bool {
@@ -288,7 +393,13 @@ impl QuickOpen {
             self.selected = 0;
             self.limited = false;
             search.searching = !self.query.is_empty();
-            let _ = search.requests.send((id, self.query.clone()));
+            self.search_error = false;
+            let options = TextOptions {
+                regex: self.regex,
+                case_sensitive: self.case_sensitive,
+                replacement: self.replacement_input.clone().filter(|_| self.previewing),
+            };
+            let _ = search.requests.send((id, self.query.clone(), options));
             return;
         }
         let (entries, query) = if self.searching_commands() {
@@ -307,9 +418,14 @@ impl QuickOpen {
             };
             let key = (rank, index);
             let position = best.partition_point(|&current| current <= key);
-            if position < RESULT_LIMIT {
+            let limit = if self.mode == Mode::Items {
+                1000
+            } else {
+                RESULT_LIMIT
+            };
+            if position < limit {
                 best.insert(position, key);
-                best.truncate(RESULT_LIMIT);
+                best.truncate(limit);
             }
         }
         self.results = best
@@ -358,6 +474,8 @@ impl Entry {
                 function,
                 command: None,
                 text_match: None,
+                replacement: None,
+                item: None,
             },
             name,
         }
@@ -366,6 +484,7 @@ impl Entry {
 
 // All disk reads and whole-document scans run on the search worker. Budgets
 // bound work even for generated trees, long lines, and very frequent matches.
+#[cfg(test)]
 fn scan_text(
     roots: &[PathBuf],
     paths: &[PathBuf],
@@ -376,6 +495,7 @@ fn scan_text(
     scan_text_within(roots, paths, open, query, TEXT_BYTE_LIMIT, cancelled)
 }
 
+#[cfg(test)]
 fn scan_text_within(
     roots: &[PathBuf],
     paths: &[PathBuf],
@@ -384,16 +504,44 @@ fn scan_text_within(
     byte_limit: usize,
     cancelled: impl Fn() -> bool,
 ) -> (Vec<SearchResult>, bool) {
-    let mut results = Vec::new();
     if query.is_empty() {
-        return (results, false);
+        return (Vec::new(), false);
     }
-    let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query))
-        .case_insensitive(true)
-        .build()
-    else {
-        return (results, true);
+    let pattern = text_pattern(query, &TextOptions::default()).unwrap();
+    scan_text_matches(roots, paths, open, &pattern, None, byte_limit, cancelled)
+}
+
+fn preview_text(text: &str) -> String {
+    const MAX_CHARS: usize = 28;
+    if let Some((end, _)) = text.char_indices().nth(MAX_CHARS) {
+        format!("{:?}…", &text[..end])
+    } else {
+        format!("{text:?}")
+    }
+}
+
+fn text_pattern(query: &str, options: &TextOptions) -> Result<regex::Regex, regex::Error> {
+    let expression = if options.regex {
+        query.to_owned()
+    } else {
+        regex::escape(query)
     };
+    regex::RegexBuilder::new(&expression)
+        .case_insensitive(!options.case_sensitive)
+        .build()
+}
+
+fn scan_text_matches(
+    roots: &[PathBuf],
+    paths: &[PathBuf],
+    open: &HashMap<PathBuf, Option<String>>,
+    pattern: &regex::Regex,
+    replacement: Option<&str>,
+    byte_limit: usize,
+    cancelled: impl Fn() -> bool,
+) -> (Vec<SearchResult>, bool) {
+    let mut results = Vec::new();
+    let mut replacement_bytes = 0;
     let mut bytes = 0;
     let mut limited = false;
     for path in paths {
@@ -424,6 +572,7 @@ fn scan_text_within(
         let mut offset = 0;
         let mut number = 0;
         let mut previous_cr = false;
+        let mut preview_source = None;
         for line in source.split_inclusive(['\r', '\n']) {
             if previous_cr && line == "\n" {
                 offset += 1;
@@ -435,29 +584,56 @@ fn scan_text_within(
             if cancelled() {
                 return (results, limited);
             }
-            for found in pattern.find_iter(line) {
+            let line_content = line.trim_end_matches(['\r', '\n']);
+            for captures in pattern.captures_iter(line_content) {
+                let found = captures.get(0).unwrap();
                 if cancelled() {
                     return (results, limited);
                 }
                 if results.len() == TEXT_MATCH_LIMIT {
                     return (results, true);
                 }
+                if replacement.is_some_and(|replacement| {
+                    line_content.len().max(1).saturating_mul(replacement.len())
+                        > TEXT_BYTE_LIMIT / 4
+                }) {
+                    return (results, true);
+                }
+                let expanded = replacement.map(|replacement| {
+                    let mut expanded = String::new();
+                    captures.expand(replacement, &mut expanded);
+                    expanded
+                });
+                replacement_bytes += expanded.as_ref().map_or(0, String::len);
+                if replacement_bytes > 16 * 1024 * 1024 {
+                    return (results, true);
+                }
                 let column = line[..found.start()].chars().count() + 1;
-                // Center snippets near the match without copying a huge line.
-                let start = line[..found.start()]
-                    .char_indices()
-                    .rev()
-                    .nth(35)
-                    .map_or(0, |(i, _)| i);
-                let snippet: String = line[start..]
-                    .trim_end_matches(['\r', '\n'])
-                    .chars()
-                    .take(100)
-                    .map(|ch| if ch.is_control() { ' ' } else { ch })
-                    .collect();
+                let (result_label, replacement) = if let Some(text) = expanded {
+                    let before = preview_text(found.as_str());
+                    let after = preview_text(&text);
+                    let label = format!("{before} → {after}   ·   {label}:{number}:{column}");
+                    let source =
+                        Arc::clone(preview_source.get_or_insert_with(|| Arc::from(source)));
+                    (label, Some(ReplacementPreview { text, source }))
+                } else {
+                    // Center snippets near the match without copying a huge line.
+                    let start = line[..found.start()]
+                        .char_indices()
+                        .rev()
+                        .nth(35)
+                        .map_or(0, |(i, _)| i);
+                    let snippet: String = line[start..]
+                        .trim_end_matches(['\r', '\n'])
+                        .chars()
+                        .take(100)
+                        .map(|ch| if ch.is_control() { ' ' } else { ch })
+                        .collect();
+                    (format!("{label}:{number}:{column}   ·   {snippet}"), None)
+                };
                 results.push(SearchResult {
                     path: path.clone(),
-                    label: format!("{label}:{number}:{column}   ·   {snippet}"),
+                    label: result_label,
                     function: None,
                     command: None,
                     text_match: Some((
@@ -467,6 +643,8 @@ fn scan_text_within(
                         },
                         found.as_str().to_owned(),
                     )),
+                    replacement,
+                    item: None,
                 });
             }
             offset += line.len();
@@ -642,6 +820,32 @@ mod tests {
         assert!(scan_text(&[], &paths, &open, "é", || true).0.is_empty());
         let open = HashMap::from([(path, None)]);
         assert!(scan_text(&[], &paths, &open, "é", || false).0.is_empty());
+    }
+
+    #[test]
+    fn project_regex_preview_expands_groups_and_respects_case() {
+        let path = PathBuf::from("/project/one.txt");
+        let open = HashMap::from([(path.clone(), Some("Key=one\r\nkey=two".into()))]);
+        let options = TextOptions {
+            regex: true,
+            case_sensitive: true,
+            replacement: None,
+        };
+        let pattern = text_pattern(r"key=(\w+)", &options).unwrap();
+        let (results, limited) =
+            scan_text_matches(&[], &[path], &open, &pattern, Some("value=$1"), 100, || {
+                false
+            });
+        assert!(!limited);
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].text_match.as_ref().unwrap().0,
+            nib_core::Match { start: 9, end: 16 }
+        );
+        let preview = results[0].replacement.as_ref().unwrap();
+        assert_eq!(preview.text, "value=two");
+        assert_eq!(&*preview.source, "Key=one\r\nkey=two");
+        assert!(results[0].label.starts_with("\"key=two\" → \"value=two\""));
     }
 
     #[test]

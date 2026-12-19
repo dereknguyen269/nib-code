@@ -6,10 +6,10 @@ edition = "2021"
 [dependencies]
 nib-core = { path = "../nib-core" }
 winit = "0.30"
-wgpu = "25"
-glyphon = "0.9"
+wgpu = "29"
+glyphon = "0.11"
 # Fit fallback monospace faces to the terminal cell grid, including bold/italic.
-cosmic-text = { version = "0.14", default-features = false, features = ["monospace_fallback"] }
+cosmic-text = { version = "0.18", default-features = false, features = ["monospace_fallback"] }
 pollster = "0.3"
 rfd = "0.15"
 bytemuck = { version = "1", features = ["derive"] }
