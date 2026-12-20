@@ -7,6 +7,24 @@ Markdown preview with a GPU renderer that shapes only visible lines. It supports
 multiple project folders, tabs, and windows, with session restore and recovery
 snapshots for unsaved work.
 
+## Features
+
+- **Editing** — multi-cursor and column selection, bracket matching and
+  auto-close, line comments, `.editorconfig` indentation, and one undo
+  operation per user-visible edit.
+- **Search** — incremental find and replace in a file, quick open by filename,
+  find and replace across the workspace, and a command palette.
+- **Code navigation** — syntax highlighting for common languages, go to
+  definition, Find References, Show Completions, Rename Symbol, diagnostics,
+  and formatting via installed language tools (gopls, rust-analyzer, Ruby LSP,
+  and the TypeScript server).
+- **Workspace** — multiple project folders per window, Git branch in the
+  header, a gutter showing changes against HEAD, and a file tree with
+  rename, move, and delete.
+- **Built-in terminal** — multiple login-shell sessions with ANSI colors,
+  tab completion, history, and 5,000 lines of scrollback.
+- **Markdown preview** — a live HTML preview beside the source on macOS.
+
 ## Get started
 
 Download the DMG for your Mac, open it, and drag **Nib.app** to **Applications**.
@@ -44,7 +62,6 @@ Run `scripts/bundle-app.sh` to build `dist/Nib.app`. The app supports Finder’s
 | [Editor guide](docs/editor.md) | Workspaces, tabs, shortcuts, search, navigation, terminal, and recovery |
 | [macOS releases and updates](docs/releases.md) | App bundles, GitHub releases, and Sparkle updates |
 | [macOS verification checklist](docs/macos-checks.md) | Native input, rendering, IME, and terminal checks |
-| [Project review](REVIEW.md) | December 2026 review and follow-up on its findings |
 
 ## Development
 
@@ -71,15 +88,14 @@ cargo run --release -p nib-core --example perf
 The [CI workflow](.github/workflows/ci.yml) runs formatting, Clippy, tests, and
 packaging on Apple Silicon and Intel Macs for pushes to `main`, release tags, and
 manual runs on those refs. Follow the [macOS verification checklist](docs/macos-checks.md)
-for rendering or input changes.
+for rendering or input changes. See [AGENTS.md](AGENTS.md) for coding style and
+testing conventions.
 
 ## Performance
 
 The targets are a first frame under 50 ms, text ready under 150 ms, keystroke to
-pixel under 10 ms at p95, and a 100 MB file open under one second. Phase 2
-measured a 68 ms median first frame and an 80 ms median text-ready time for a
-small file. See the [Phase 2 report](PHASE2.md), [Phase 3 results](PHASE3.md),
-and [renderer experiment](SPIKE.md) for the recorded measurements and methods.
+pixel under 10 ms at p95, and a 100 MB file open under one second. Benchmark
+inputs and recorded measurements live in `results/`.
 
 ```sh
 # Launch benchmark: release build, 10 runs (requires Python 3 and a GUI session)

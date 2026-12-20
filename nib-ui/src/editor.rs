@@ -443,6 +443,7 @@ struct Editor {
     quick_open: Option<QuickOpen>,
     chrome_cache: LabelCache,
     tree_cache: HashMap<usize, CbBuffer>,
+    last_tree_check: Instant,
     syntax: Option<syntax::Language>,
     #[cfg(target_os = "macos")]
     markdown_preview: Option<markdown::Preview>,
@@ -548,6 +549,7 @@ impl Editor {
             quick_open: None,
             chrome_cache: HashMap::new(),
             tree_cache: HashMap::new(),
+            last_tree_check: Instant::now(),
             syntax: None,
             #[cfg(target_os = "macos")]
             markdown_preview: None,
@@ -2775,6 +2777,7 @@ impl Editor {
             }
             WindowEvent::Focused(true) => {
                 self.refresh_branch();
+                self.refresh_tree_if_changed();
                 self.check_external_change();
                 self.refresh_git_gutter();
                 if self.focused_ms.is_none() {
@@ -4000,6 +4003,7 @@ impl ApplicationHandler<Wake> for App {
                 next_blink = next_blink.min(deadline);
             }
             editor.refresh_git_if_idle(now);
+            editor.poll_tree_if_idle(now);
             let recovery_due = |doc: &Document| {
                 doc.needs_recovery()
                     && doc.last_edit.elapsed() >= Duration::from_secs(1)

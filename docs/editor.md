@@ -13,7 +13,10 @@ Choose **File → Open Folder…** or press **⌘Shift+O** to add a project to t
 Choose **Window → Open Folder in New Window…** to give a project its own window. **Window → New Window** opens a blank editor (**⌘Shift+N**). Each window has its own project folders and tabs. On relaunch, Nib restores the last window’s project folders and active file. You can also run `nib path/to/folder` or drop a folder onto any editor window.
 
 Use the sidebar button or **⌘B** to toggle the file tree. Click a folder to
-expand it or a file to open it in a tab.
+expand it or a file to open it in a tab. The tree refreshes itself when files
+or folders are added, removed, or renamed on disk — in another app, by git,
+or in the built-in terminal — so no manual refresh is needed. Unexpanded
+folders show their current contents when you expand them.
 
 Drag the divider on the right edge of the sidebar to resize it. It can expand
 with the window while leaving at least 320 logical pixels of space for the editor. Right-click
@@ -178,8 +181,9 @@ as you edit, including unsaved changes. It follows the active Markdown tab and
 renders tables, task lists, code blocks, and images. Preview supports Markdown
 files up to 2 MiB. Drag the divider between source and preview to resize the
 panes. Use the preview’s **×** button or the same shortcut to close it. Rendering
-uses the system `libcmark-gfm` library and WebKit. The preview displays local
-and embedded images and blocks remote images.
+uses the system `libcmark-gfm` library and WebKit. The preview displays local,
+embedded, and remote images, including images written as HTML (`<img>` tags);
+scripts in the document are blocked.
 
 Choose **Nib → Settings…** on macOS or press **⌘,** to change the color theme
 and text size across open windows. The **View** menu offers **Color Theme:

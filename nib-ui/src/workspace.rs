@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub struct Row {
     pub path: PathBuf,
@@ -12,6 +13,10 @@ pub struct Row {
 pub struct Workspace {
     pub rows: Vec<Row>,
     pub scroll_rows: f32,
+    /// Mtimes of the expanded directories as last read from disk. A directory's
+    /// mtime changes when entries are added, removed, or renamed directly in
+    /// it, so comparing against it detects external changes to the listing.
+    expanded_stamp: Vec<(PathBuf, Option<SystemTime>)>,
 }
 
 impl Workspace {
@@ -19,6 +24,7 @@ impl Workspace {
         let mut workspace = Self {
             rows: Vec::new(),
             scroll_rows: 0.0,
+            expanded_stamp: Vec::new(),
         };
         workspace.add(path)?;
         Ok(workspace)
@@ -67,6 +73,7 @@ impl Workspace {
         {
             let end = self.subtree_end(index);
             self.rows.drain(index..end);
+            self.capture_expanded_stamp();
         }
     }
 
@@ -130,7 +137,29 @@ impl Workspace {
             index += len;
         }
         self.scroll(0.0, visible);
+        self.capture_expanded_stamp();
         error.map_or(Ok(()), Err)
+    }
+
+    /// True when an expanded directory gained, lost, or renamed an entry on
+    /// disk since the listing was last read. Collapsed directories are not
+    /// listed, and expanding one re-reads it, so they need no check.
+    pub fn expanded_stale(&self) -> bool {
+        let mut stamped = self.expanded_stamp.iter();
+        let changed = self
+            .rows
+            .iter()
+            .filter(|row| row.expanded && row.directory)
+            .any(|row| {
+                stamped
+                    .next()
+                    .is_none_or(|(path, stamp)| path != &row.path || *stamp != dir_stamp(&row.path))
+            });
+        changed || stamped.next().is_some()
+    }
+
+    fn capture_expanded_stamp(&mut self) {
+        self.expanded_stamp = expanded_stamp(&self.rows);
     }
 
     pub fn first_row(&self) -> usize {
@@ -148,6 +177,7 @@ impl Workspace {
             let end = self.subtree_end(index);
             self.rows.drain(index + 1..end);
             self.rows[index].expanded = false;
+            self.capture_expanded_stamp();
             return Ok(());
         }
         let mut children = Vec::new();
@@ -170,8 +200,20 @@ impl Workspace {
         });
         self.rows.splice(index + 1..index + 1, children);
         self.rows[index].expanded = true;
+        self.capture_expanded_stamp();
         Ok(())
     }
+}
+
+fn expanded_stamp(rows: &[Row]) -> Vec<(PathBuf, Option<SystemTime>)> {
+    rows.iter()
+        .filter(|row| row.expanded && row.directory)
+        .map(|row| (row.path.clone(), dir_stamp(&row.path)))
+        .collect()
+}
+
+fn dir_stamp(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|meta| meta.modified()).ok()
 }
 
 fn ignored_directory(name: &str) -> bool {
@@ -432,6 +474,62 @@ mod tests {
             .iter()
             .any(|row| row.path == to.join("nested/file.rs")));
         assert!(!tree.rows.iter().any(|row| row.path.starts_with(&from)));
+        Ok(())
+    }
+
+    #[test]
+    fn external_changes_to_expanded_folders_are_detected_and_refreshed() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_path_buf();
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/main.rs"), "")?;
+        let mut tree = Workspace::open(root.clone())?;
+        tree.toggle(1)?;
+        assert!(!tree.expanded_stale());
+
+        // Additions and removals in expanded folders need no manual refresh.
+        fs::write(root.join("new.rs"), "")?;
+        fs::create_dir(root.join("pkg"))?;
+        assert!(tree.expanded_stale());
+        tree.refresh(None, 10)?;
+        assert!(!tree.expanded_stale());
+        assert!(tree.rows.iter().any(|row| row.path == root.join("new.rs")));
+        assert!(tree.rows.iter().any(|row| row.path == root.join("pkg")));
+
+        fs::write(root.join("src/lib.rs"), "")?;
+        assert!(tree.expanded_stale());
+        tree.refresh(None, 10)?;
+        assert!(tree
+            .rows
+            .iter()
+            .any(|row| row.path == root.join("src/lib.rs")));
+
+        fs::remove_file(root.join("new.rs"))?;
+        fs::remove_dir_all(root.join("pkg"))?;
+        assert!(tree.expanded_stale());
+        tree.refresh(None, 10)?;
+        assert!(!tree.expanded_stale());
+        assert!(!tree.rows.iter().any(|row| row.path == root.join("new.rs")));
+        assert!(!tree.rows.iter().any(|row| row.path == root.join("pkg")));
+        Ok(())
+    }
+
+    #[test]
+    fn changes_inside_collapsed_folders_wait_for_expansion() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_path_buf();
+        fs::create_dir(root.join("src"))?;
+        let mut tree = Workspace::open(root.clone())?;
+        assert!(!tree.expanded_stale());
+
+        fs::write(root.join("src/main.rs"), "")?;
+        assert!(!tree.expanded_stale());
+        tree.toggle(1)?;
+        assert!(tree
+            .rows
+            .iter()
+            .any(|row| row.path == root.join("src/main.rs")));
+        assert!(!tree.expanded_stale());
         Ok(())
     }
 

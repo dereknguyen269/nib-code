@@ -788,6 +788,30 @@ impl Editor {
         }
     }
 
+    /// Re-read the listing when files or folders were added or removed on
+    /// disk outside the editor (another app, git, or the built-in terminal),
+    /// so the user need not choose Refresh File Tree by hand.
+    pub(super) fn refresh_tree_if_changed(&mut self) {
+        if self.tree_rename.is_some() {
+            return;
+        }
+        let stale = self
+            .workspace
+            .as_ref()
+            .is_some_and(Workspace::expanded_stale);
+        if stale {
+            self.refresh_tree(None);
+            self.window.request_redraw();
+        }
+    }
+
+    pub(super) fn poll_tree_if_idle(&mut self, now: Instant) {
+        if now.duration_since(self.last_tree_check) >= Duration::from_secs(1) {
+            self.last_tree_check = now;
+            self.refresh_tree_if_changed();
+        }
+    }
+
     fn apply_tree_action(&mut self, action: Action, path: &Path) {
         let result = match action {
             Action::CopyPath | Action::CopyRelativePath => {

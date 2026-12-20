@@ -16,11 +16,19 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 const PREVIEW_DELAY: Duration = Duration::from_millis(180);
 const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const PREVIEW_CSS: &str = include_str!("markdown.css");
-// Local and inline images only: `https:` here would let an untrusted
-// document's remote images leak the viewer's IP and that the file was
-// opened to that server.
+// Images may load from local files, data URIs, or the network so documents
+// that reference hosted images render as authored; the preview is opened
+// deliberately by the user. Everything else stays blocked: `default-src
+// 'none'` and the absence of a `script-src` directive keep scripts (including
+// inline handlers from raw HTML) inert, and forms cannot submit.
 const PREVIEW_CSP: &str =
-    "default-src 'none'; img-src file: data:; style-src 'unsafe-inline'; form-action 'none'";
+    "default-src 'none'; img-src file: data: http: https:; style-src 'unsafe-inline'; form-action 'none'";
+
+// cmark-gfm render option that emits raw HTML instead of escaping it, so
+// HTML images (`<img>`, `<picture>`) render like Markdown images instead of
+// showing as text. Script execution from that HTML is prevented by the CSP
+// above, and link activation is gated by the navigation delegate.
+const CMARK_OPT_UNSAFE: c_int = 1 << 17;
 
 type CmarkPtr = *mut c_void;
 
@@ -94,8 +102,7 @@ fn markdown_html(source: &str) -> Option<String> {
         let html = if root.is_null() {
             None
         } else {
-            // Default renderer options omit raw HTML and unsafe link schemes.
-            let output = (api.render_html)(root, 0, (api.extensions)(parser));
+            let output = (api.render_html)(root, CMARK_OPT_UNSAFE, (api.extensions)(parser));
             let html = if output.is_null() {
                 None
             } else {
@@ -528,17 +535,26 @@ mod tests {
     }
 
     #[test]
-    fn preview_csp_blocks_remote_images_but_allows_local_ones() {
-        assert!(!PREVIEW_CSP.contains("https:"));
-        assert!(!PREVIEW_CSP.contains("http:"));
-        assert!(PREVIEW_CSP.contains("img-src file: data:;"));
+    fn preview_csp_allows_images_but_blocks_scripts() {
+        assert!(PREVIEW_CSP.contains("img-src file: data: http: https:;"));
+        // No script-src allowance: scripts and inline handlers fall back to
+        // `default-src 'none'`, so raw HTML from a document stays inert.
+        assert!(PREVIEW_CSP.contains("default-src 'none';"));
+        assert!(!PREVIEW_CSP.contains("script-src"));
+        assert!(!PREVIEW_CSP.contains("'unsafe-inline' script"));
     }
 
     #[test]
-    fn omits_raw_html_and_dangerous_links() {
-        let html = markdown_html("<script>alert(1)</script>\n\n[unsafe](javascript:alert%281%29)\n\n![Diagram](./doc.png)").unwrap();
-        assert!(!html.contains("<script"));
-        assert!(!html.contains("javascript:"));
-        assert!(html.contains("src=\"./doc.png\""));
+    fn renders_markdown_and_html_images() {
+        let html = markdown_html(
+            "![Diagram](./doc.png)\n\n<img src=\"./chart.png\" alt=\"Chart\" width=\"400\">\n\n![Remote](https://example.com/pic.png)",
+        )
+        .unwrap();
+        assert!(html.contains("src=\"./doc.png\""), "{html}");
+        assert!(html.contains("<img src=\"./chart.png\""), "{html}");
+        assert!(
+            html.contains("src=\"https://example.com/pic.png\""),
+            "{html}"
+        );
     }
 }
