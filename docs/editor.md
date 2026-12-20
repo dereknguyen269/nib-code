@@ -213,6 +213,15 @@ the visible output. Drag the panel's top edge to
 resize it and scroll with the mouse wheel or Shift+PageUp/PageDown. Typing
 returns to the live prompt. Use **⌘V** to paste (**Ctrl+Shift+V** elsewhere).
 
+Full-screen terminal apps (`vim`, `less`, `opencode`, `codex`, …) render in
+the alternate screen, which has no scrollback of its own, so while one is
+running the wheel belongs to the app: it is forwarded as mouse reports when
+the app asked for mouse tracking, or as ↑/↓ arrow keys in the alternate
+screen when the app has not turned that off (DECSET 1007). Shift+PageUp/
+PageDown likewise sends PageUp/PageDown to the app instead of scrolling
+locally. Ordinary shell output keeps using the terminal's own 5,000-line
+scrollback.
+
 Click **+ New**, press `` Ctrl+Shift+` ``, or choose **View → New Terminal** to start
 another shell in the current project folder. Switch with the terminal tabs or
 **Ctrl+PageUp/PageDown** while the terminal is focused. If the tabs overflow,

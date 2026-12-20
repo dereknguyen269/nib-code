@@ -296,22 +296,45 @@ impl Editor {
             .is_some_and(|bounds| bounds.contains(pos.x as f32, pos.y as f32))
     }
 
-    pub(super) fn scroll_terminal(&mut self, delta: f32) {
+    pub(super) fn scroll_terminal(&mut self, delta: f32, pos: PhysicalPosition<f64>) {
         self.terminal.clear_selection();
         let scale = self.scale();
+        let (rows, cols) = self.terminal_grid();
+        // Pointer cell for mouse reports; apps that track the mouse ignore
+        // reports outside their scrollable pane anyway.
+        let cell = self.terminal_body().map(|body| {
+            let col = ((pos.x as f32 - body.x) / (CELL_WIDTH * scale)).floor() as i32;
+            let row = ((pos.y as f32 - body.y) / (ROW_HEIGHT * scale)).floor() as i32;
+            (
+                row.clamp(0, i32::from(rows) - 1) as u16,
+                col.clamp(0, i32::from(cols) - 1) as u16,
+            )
+        });
         let Some(tab) = self.terminal.current_mut() else {
             return;
         };
         tab.wheel_remainder += delta / (ROW_HEIGHT * scale);
         let lines = tab.wheel_remainder.trunc() as i32;
-        if lines != 0 {
-            tab.wheel_remainder -= lines as f32;
-            if let Some(session) = &tab.session {
-                session.scroll(lines);
-                self.terminal.dirty = true;
-                self.window.request_redraw();
-            }
+        if lines == 0 {
+            return;
         }
+        tab.wheel_remainder -= lines as f32;
+        let Some(session) = &tab.session else {
+            return;
+        };
+        // Alternate-screen TUIs (opencode, Codex, ...) have no scrollback:
+        // forward the wheel to the app, which scrolls its own viewport.
+        let forwarded = cell
+            .map(|(row, col)| terminal::wheel_bytes(lines, row, col, session.input_modes()))
+            .filter(|bytes| !bytes.is_empty());
+        match forwarded {
+            Some(bytes) => {
+                let _ = session.write(bytes);
+            }
+            None => session.scroll(lines),
+        }
+        self.terminal.dirty = true;
+        self.window.request_redraw();
     }
 
     pub(super) fn over_terminal_divider(&self, pos: PhysicalPosition<f64>) -> bool {
@@ -614,12 +637,20 @@ impl Editor {
             )
         {
             if let Some(session) = self.terminal.session() {
-                let rows = self.terminal_grid().0 as i32;
-                session.scroll(if ev.logical_key == Key::Named(NamedKey::PageUp) {
-                    rows
+                let up = ev.logical_key == Key::Named(NamedKey::PageUp);
+                if session.input_modes().alternate_screen {
+                    // No local scrollback to page in the alternate screen;
+                    // let the app page its own content (Codex/opencode bind
+                    // PageUp/PageDown to transcript scrolling).
+                    let _ = session.write(if up {
+                        b"\x1b[5~".to_vec()
+                    } else {
+                        b"\x1b[6~".to_vec()
+                    });
                 } else {
-                    -rows
-                });
+                    let rows = self.terminal_grid().0 as i32;
+                    session.scroll(if up { rows } else { -rows });
+                }
                 self.terminal.dirty = true;
                 self.window.request_redraw();
             }

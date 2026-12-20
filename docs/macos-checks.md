@@ -63,6 +63,10 @@ cleanup, bounded scrollback, ANSI parsing, and terminal text layout. Run the fol
 6. Produce several pages of output. Browse history with the wheel or
    Shift+PageUp/PageDown. Type to return to the prompt. Try `less` or `vim` and verify that
    quitting restores the normal screen. Run `exit`, then use Restart.
+   With an alternate-screen TUI that tracks the mouse (`opencode`, `codex`),
+   verify that the wheel (and Shift+PageUp/PageDown) scrolls the app's own
+   content rather than doing nothing, and that quitting the app restores the
+   shell and its scrollback.
 7. Use + New, Ctrl+Shift+backtick, and View → New Terminal to start several
    shells. Set different variables/directories in each and switch with the tabs
    and Ctrl+PageUp/PageDown. Verify that their input, output, and scrollback

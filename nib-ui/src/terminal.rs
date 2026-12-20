@@ -9,8 +9,22 @@ use std::sync::{mpsc, Arc, Mutex};
 const SCROLLBACK: usize = 5_000;
 const MAX_INPUT: usize = 1024 * 1024;
 
-#[derive(Default)]
-struct Replies(Vec<u8>);
+struct Replies {
+    bytes: Vec<u8>,
+    /// DECSET 1007 "alternate scroll": wheel in the alternate screen is sent
+    /// to the app as arrow keys. vt100 does not track it, and xterm's default
+    /// is on, so apps opt out explicitly (Codex sends `?1007l`).
+    alternate_scroll: bool,
+}
+
+impl Default for Replies {
+    fn default() -> Self {
+        Self {
+            bytes: Vec::new(),
+            alternate_scroll: true,
+        }
+    }
+}
 
 impl vt100::Callbacks for Replies {
     fn unhandled_csi(
@@ -21,17 +35,27 @@ impl vt100::Callbacks for Replies {
         params: &[&[u16]],
         command: char,
     ) {
+        // vt100 calls this once per unhandled mode with the full param list,
+        // and a DECSET/DECRST can carry several modes at once. Restrict to
+        // h/l so other private sequences mentioning 1007 cannot flip it.
+        if first == Some(b'?')
+            && matches!(command, 'h' | 'l')
+            && params.iter().any(|param| param.first() == Some(&1007))
+        {
+            self.alternate_scroll = command == 'h';
+            return;
+        }
         if first.is_some() {
             return;
         }
         match (command, params.first().and_then(|p| p.first()).copied()) {
-            ('n', Some(5)) => self.0.extend_from_slice(b"\x1b[0n"),
+            ('n', Some(5)) => self.bytes.extend_from_slice(b"\x1b[0n"),
             ('n', Some(6)) => {
                 let (row, col) = screen.cursor_position();
-                self.0
+                self.bytes
                     .extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
             }
-            ('c', None | Some(0)) => self.0.extend_from_slice(b"\x1b[?1;2c"),
+            ('c', None | Some(0)) => self.bytes.extend_from_slice(b"\x1b[?1;2c"),
             _ => {}
         }
     }
@@ -60,6 +84,17 @@ pub(crate) struct Snapshot {
     pub scrolled: bool,
     pub status: Option<String>,
     pub contents: String,
+}
+
+/// Input modes the running application has requested, read from the live
+/// parser (not a snapshot) so wheel routing sees mode changes immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InputModes {
+    pub alternate_screen: bool,
+    pub application_cursor: bool,
+    pub alternate_scroll: bool,
+    pub mouse_mode: vt100::MouseProtocolMode,
+    pub mouse_encoding: vt100::MouseProtocolEncoding,
 }
 
 impl Terminal {
@@ -131,7 +166,7 @@ impl Terminal {
                     Ok(count) => {
                         let mut state = read_state.lock().unwrap();
                         state.parser.process(&bytes[..count]);
-                        let response = std::mem::take(&mut state.parser.callbacks_mut().0);
+                        let response = std::mem::take(&mut state.parser.callbacks_mut().bytes);
                         drop(state);
                         if !response.is_empty() {
                             let _ = replies.try_send(response);
@@ -246,6 +281,18 @@ impl Terminal {
         let offset = screen.scrollback().saturating_add_signed(lines as isize);
         screen.set_scrollback(offset);
     }
+
+    pub fn input_modes(&self) -> InputModes {
+        let state = self.state.lock().unwrap();
+        let screen = state.parser.screen();
+        InputModes {
+            alternate_screen: screen.alternate_screen(),
+            application_cursor: screen.application_cursor(),
+            alternate_scroll: state.parser.callbacks().alternate_scroll,
+            mouse_mode: screen.mouse_protocol_mode(),
+            mouse_encoding: screen.mouse_protocol_encoding(),
+        }
+    }
 }
 
 impl Drop for Terminal {
@@ -270,6 +317,69 @@ fn wake(pending: &AtomicBool, ready: &Arc<dyn Fn() + Send + Sync>) {
     if !pending.swap(true, Ordering::AcqRel) {
         ready();
     }
+}
+
+/// Encode a wheel scroll for the running application, if it owns the wheel.
+///
+/// Full-screen TUIs such as opencode and Codex drive their own internal
+/// viewport from the alternate screen, which has no scrollback to scroll:
+/// moving the local scrollback offset there is a no-op (vt100 clamps it to
+/// the alternate grid's zero-length scrollback). Like xterm, route the wheel
+/// to the app instead:
+///
+/// - mouse reporting on: one mouse report per line at the pointer cell
+///   (button 64 = wheel up/older, 65 = wheel down/newer), encoded per the
+///   requested protocol. Codex/OpenTUI scroll one row per report.
+/// - alternate screen with alternate scroll (DECSET 1007) still on: arrow
+///   keys, as `less`/`vim`-style apps expect.
+///
+/// Returns empty when the app owns neither; the caller then scrolls the
+/// terminal's own scrollback. `lines > 0` means wheel up (toward older
+/// content), matching [`Terminal::scroll`].
+pub(crate) fn wheel_bytes(lines: i32, row: u16, col: u16, modes: InputModes) -> Vec<u8> {
+    let count = lines.unsigned_abs() as usize;
+    if modes.mouse_mode != vt100::MouseProtocolMode::None {
+        let button = if lines > 0 { 64 } else { 65 };
+        let mut bytes = Vec::new();
+        for _ in 0..count {
+            match modes.mouse_encoding {
+                vt100::MouseProtocolEncoding::Sgr => bytes.extend_from_slice(
+                    format!(
+                        "\x1b[<{button};{};{}M",
+                        col.saturating_add(1),
+                        row.saturating_add(1)
+                    )
+                    .as_bytes(),
+                ),
+                vt100::MouseProtocolEncoding::Utf8 => {
+                    bytes.extend_from_slice(b"\x1b[M");
+                    for value in [button, col.saturating_add(1), row.saturating_add(1)] {
+                        let mut buf = [0; 4];
+                        let ch = char::from_u32(u32::from(value) + 32).unwrap_or('?');
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                vt100::MouseProtocolEncoding::Default => {
+                    bytes.extend_from_slice(b"\x1b[M");
+                    // Single-byte protocol cannot represent cells past 223.
+                    for value in [button, col.saturating_add(1), row.saturating_add(1)] {
+                        bytes.push((u32::from(value) + 32).min(255) as u8);
+                    }
+                }
+            }
+        }
+        return bytes;
+    }
+    if modes.alternate_screen && modes.alternate_scroll {
+        let sequence: &[u8] = match (lines > 0, modes.application_cursor) {
+            (true, true) => b"\x1bOA",
+            (true, false) => b"\x1b[A",
+            (false, true) => b"\x1bOB",
+            (false, false) => b"\x1b[B",
+        };
+        return sequence.repeat(count);
+    }
+    Vec::new()
 }
 
 /// Encode keyboard input using the terminal's current cursor-key mode.
@@ -485,7 +595,7 @@ mod tests {
             parser.screen().cell(0, 0).unwrap().fgcolor(),
             vt100::Color::Idx(1)
         );
-        assert_eq!(parser.callbacks().0, b"\x1b[2;1R");
+        assert_eq!(parser.callbacks().bytes, b"\x1b[2;1R");
         parser.process(b"\x1b[?1049hhello\x1b[?1049l");
         assert!(parser.screen().contents().contains("tiếng việt"));
     }
@@ -589,5 +699,158 @@ mod tests {
         terminal.write(b"hello\r".to_vec()).unwrap();
         assert!(!terminal.snapshot().scrolled);
         assert!(terminal.write(vec![b'a'; MAX_INPUT + 1]).is_err());
+    }
+
+    fn modes(
+        alternate_screen: bool,
+        alternate_scroll: bool,
+        mouse_mode: vt100::MouseProtocolMode,
+        mouse_encoding: vt100::MouseProtocolEncoding,
+    ) -> InputModes {
+        InputModes {
+            alternate_screen,
+            application_cursor: false,
+            alternate_scroll,
+            mouse_mode,
+            mouse_encoding,
+        }
+    }
+
+    #[test]
+    fn wheel_is_forwarded_as_mouse_reports_to_apps_tracking_the_mouse() {
+        use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+        // Codex/OpenTUI shape: alternate screen, alternate scroll off, SGR mouse.
+        let sgr = modes(
+            true,
+            false,
+            MouseProtocolMode::AnyMotion,
+            MouseProtocolEncoding::Sgr,
+        );
+        assert_eq!(wheel_bytes(2, 1, 2, sgr), b"\x1b[<64;3;2M\x1b[<64;3;2M");
+        assert_eq!(wheel_bytes(-1, 0, 0, sgr), b"\x1b[<65;1;1M");
+        assert!(wheel_bytes(0, 0, 0, sgr).is_empty());
+
+        let plain = modes(
+            true,
+            false,
+            MouseProtocolMode::PressRelease,
+            MouseProtocolEncoding::Default,
+        );
+        // ESC [ M, then button+32, col+1+32, row+1+32.
+        assert_eq!(wheel_bytes(1, 1, 2, plain), b"\x1b[M`#\"");
+
+        let utf8 = modes(
+            true,
+            false,
+            MouseProtocolMode::Press,
+            MouseProtocolEncoding::Utf8,
+        );
+        // Column 300 does not fit one byte; the UTF-8 encoding carries it.
+        assert_eq!(wheel_bytes(1, 0, 300, utf8), "\x1b[M`\u{14d}!".as_bytes());
+
+        // Mouse reporting wins even on the normal screen (e.g. vim mouse=a).
+        let normal = modes(
+            false,
+            true,
+            MouseProtocolMode::PressRelease,
+            MouseProtocolEncoding::Sgr,
+        );
+        assert_eq!(wheel_bytes(1, 0, 0, normal), b"\x1b[<64;1;1M");
+    }
+
+    #[test]
+    fn wheel_falls_back_to_arrows_only_when_alternate_scroll_is_on() {
+        use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+        let alt = modes(
+            true,
+            true,
+            MouseProtocolMode::None,
+            MouseProtocolEncoding::Default,
+        );
+        assert_eq!(wheel_bytes(2, 0, 0, alt), b"\x1b[A\x1b[A");
+        assert_eq!(wheel_bytes(-1, 0, 0, alt), b"\x1b[B");
+
+        let mut app_cursor = alt;
+        app_cursor.application_cursor = true;
+        assert_eq!(wheel_bytes(1, 0, 0, app_cursor), b"\x1bOA");
+        assert_eq!(wheel_bytes(-1, 0, 0, app_cursor), b"\x1bOB");
+
+        // Explicitly off (Codex): the app does not want arrow keys.
+        let off = modes(
+            true,
+            false,
+            MouseProtocolMode::None,
+            MouseProtocolEncoding::Default,
+        );
+        assert!(wheel_bytes(3, 0, 0, off).is_empty());
+
+        // Normal screen without mouse reporting: caller scrolls scrollback.
+        let normal = modes(
+            false,
+            true,
+            MouseProtocolMode::None,
+            MouseProtocolEncoding::Default,
+        );
+        assert!(wheel_bytes(3, 0, 0, normal).is_empty());
+    }
+
+    #[test]
+    fn alternate_scroll_mode_is_tracked_from_decset_and_decrst() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 40, 0, Replies::default());
+        assert!(parser.callbacks().alternate_scroll);
+        parser.process(b"\x1b[?1007l");
+        assert!(!parser.callbacks().alternate_scroll);
+        // Combined mode lists are reported with every param present.
+        parser.process(b"\x1b[?1000;1006;1007h");
+        assert!(parser.callbacks().alternate_scroll);
+        parser.process(b"\x1b[?1007l");
+        assert!(!parser.callbacks().alternate_scroll);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wheel_reaches_an_alt_screen_app_with_mouse_reporting() {
+        use std::time::{Duration, Instant};
+        use vt100::MouseProtocolMode;
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.cwd(directory.path());
+        // The opencode/Codex shape: alternate screen, alternate scroll off,
+        // SGR mouse reporting; `cat -v` plays the app and echoes input back
+        // as visible text.
+        command.args([
+            "-c",
+            "printf '\\033[?1049h\\033[?1007l\\033[?1000h\\033[?1006h'; stty raw -echo; cat -v",
+        ]);
+        let terminal =
+            Terminal::spawn_command(directory.path(), 6, 40, command, Arc::new(|| {})).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while {
+            let modes = terminal.input_modes();
+            !(modes.alternate_screen
+                && !modes.alternate_scroll
+                && modes.mouse_mode != MouseProtocolMode::None)
+        } {
+            assert!(Instant::now() < deadline, "app modes never became active");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Root cause: local scrollback cannot move the alternate screen.
+        terminal.scroll(3);
+        assert!(!terminal.snapshot().scrolled);
+
+        let bytes = wheel_bytes(2, 1, 2, terminal.input_modes());
+        assert_eq!(bytes, b"\x1b[<64;3;2M\x1b[<64;3;2M");
+        terminal.write(bytes).unwrap();
+        loop {
+            let contents = terminal.snapshot().contents;
+            if contents.matches("^[[<64;3;2M").count() == 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "wheel reports never reached the app: {contents}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

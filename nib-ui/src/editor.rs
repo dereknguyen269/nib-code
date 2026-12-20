@@ -3075,8 +3075,8 @@ impl Editor {
                 if over_tree {
                     self.force_commit_tree_rename();
                 }
-                if self.cursor_pos.is_some_and(|pos| self.in_terminal(pos)) {
-                    self.scroll_terminal(dy);
+                if let Some(pos) = self.cursor_pos.filter(|pos| self.in_terminal(*pos)) {
+                    self.scroll_terminal(dy, pos);
                     return;
                 }
                 let visible = self.tree_visible_rows();
