@@ -18,7 +18,11 @@ For a universal build, install both targets with
 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Use
 `--universal` with a build so the script can combine the two binaries.
 
-The bundle is ad-hoc signed and ships without notarization. Bundling regenerates
+The bundle is ad-hoc signed and ships without notarization. For distribution
+without Gatekeeper friction, configure Developer ID signing and submit
+packages through Apple's notarization service before describing a release as
+notarized. Never commit signing identities, private keys, or notarization
+credentials. Bundling regenerates
 the app icon if `packaging/AppIcon.icns` is missing. Run
 `scripts/make-icon.sh` to regenerate it from [AppIcon.svg](../packaging/AppIcon.svg).
 The README uses [NibLogo.svg](../packaging/NibLogo.svg).
@@ -28,7 +32,8 @@ The README uses [NibLogo.svg](../packaging/NibLogo.svg).
 The [CI workflow](../.github/workflows/ci.yml) checks formatting, runs Clippy and
 tests, and builds macOS packages on Apple Silicon and Intel runners. CI runs
 on pushes to `main`, release tags, and manual runs on those refs. Successful
-builds upload DMG and ZIP files as the `Nib-macos-arm64` and
+builds verify the packaged DMG and ZIP contents, signature, architecture, version
+and font notices before uploading them as the `Nib-macos-arm64` and
 `Nib-macos-x86_64` workflow artifacts for 14 days.
 
 To publish a [GitHub Release](https://github.com/dereknguyen269/nib-code/releases),

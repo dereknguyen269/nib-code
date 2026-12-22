@@ -249,8 +249,13 @@ last active file if it still exists.
 
 If the app closes unexpectedly, Nib offers to reopen recovered untitled drafts
 at launch. For a saved file with recovery data, reopen that file to recover its
-unsaved changes. Recovery snapshots cover modified buffers up to 20 MiB and
-are written after a one-second idle interval.
+unsaved changes. Choose **Recover Copy** to open the snapshot as a separate
+unsaved tab without replacing the current disk file, **Keep for Later** to retain
+the snapshot, or **Discard Snapshot** to explicitly remove it. A newer disk
+timestamp does not discard recovered edits. Recovery snapshots cover modified
+buffers up to 20 MiB and are written after a one-second idle interval. On macOS
+and Linux, Nib writes its private state with owner-only file and directory
+permissions; existing document permissions are preserved on normal saves.
 
 Nib detects external file changes when the window regains focus. Clean buffers
 reload from disk. Nib asks before a save overwrites external changes.

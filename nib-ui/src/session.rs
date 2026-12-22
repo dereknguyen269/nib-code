@@ -38,7 +38,7 @@ impl Session {
 
     pub fn write(&self) -> io::Result<()> {
         let bytes = self.encode();
-        safety::atomic_write(&safety::support_dir().join("session.txt"), |file| {
+        safety::atomic_write_private(&safety::support_dir().join("session.txt"), |file| {
             file.write_all(&bytes)
         })
     }

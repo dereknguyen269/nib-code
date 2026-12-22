@@ -27,8 +27,12 @@ snapshots for unsaved work.
 
 ## Get started
 
-Download the DMG for your Mac, open it, and drag **Nib.app** to **Applications**.
-The packages are ad-hoc signed and ship without notarization. [Download Nib](https://github.com/dereknguyen269/nib-code/releases)
+Download the DMG for your Mac from [GitHub Releases](https://github.com/dereknguyen269/nib-code/releases)
+when a release is available. Open it and drag **Nib.app** to **Applications**.
+If no release has been published, use the source build instructions below or
+download packages from a successful [GitHub Actions run](https://github.com/dereknguyen269/nib-code/actions)
+(GitHub sign-in may be required). The standard packages are ad-hoc signed and
+ship without notarization.
 
 To build from source on macOS, install Rust with Cargo and the Xcode Command
 Line Tools. Run these commands from the repository root.
@@ -61,6 +65,8 @@ Run `scripts/bundle-app.sh` to build `dist/Nib.app`. The app supports Finder’s
 | --- | --- |
 | [Editor guide](docs/editor.md) | Workspaces, tabs, shortcuts, search, navigation, terminal, and recovery |
 | [macOS releases and updates](docs/releases.md) | App bundles, GitHub releases, and Sparkle updates |
+| [Security policy](SECURITY.md) | Report security vulnerabilities privately |
+| [Third-party notices](THIRD_PARTY_NOTICES.md) | Bundled fonts and framework notices |
 | [macOS verification checklist](docs/macos-checks.md) | Native input, rendering, IME, and terminal checks |
 
 ## Development

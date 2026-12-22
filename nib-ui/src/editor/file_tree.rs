@@ -41,7 +41,7 @@ impl SidebarSettings {
     }
 
     fn save(&self) -> io::Result<()> {
-        safety::atomic_write(&safety::support_dir().join("sidebar.txt"), |file| {
+        safety::atomic_write_private(&safety::support_dir().join("sidebar.txt"), |file| {
             writeln!(file, "{} {}", self.width, self.font_size)
         })
     }
