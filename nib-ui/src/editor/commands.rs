@@ -11,6 +11,7 @@ pub(crate) enum Command {
     Format,
     References,
     RenameSymbol,
+    ResetWorkspaceTrust,
     SplitEditor,
     SwapSplit,
     GitChanges,
@@ -34,6 +35,8 @@ pub(crate) enum Command {
     SwitchTheme,
     #[cfg(target_os = "macos")]
     ToggleMarkdownPreview,
+    #[cfg(target_os = "macos")]
+    ToggleRemoteMarkdownImages,
     ToggleTerminal,
     NewTerminal,
     OpenTerminal,
@@ -82,11 +85,14 @@ impl ToolbarMenu {
                 Command::Reload,
                 Command::GoToDefinition,
                 Command::SearchFunctions,
+                Command::ResetWorkspaceTrust,
             ],
             Self::View => &[
                 Command::ToggleSidebar,
                 #[cfg(target_os = "macos")]
                 Command::ToggleMarkdownPreview,
+                #[cfg(target_os = "macos")]
+                Command::ToggleRemoteMarkdownImages,
                 Command::IncreaseTextSize,
                 Command::DecreaseTextSize,
                 Command::ResetTextSize,
@@ -120,6 +126,7 @@ impl Command {
             Self::Format => "Format Document",
             Self::References => "Find References",
             Self::RenameSymbol => "Rename Symbol…",
+            Self::ResetWorkspaceTrust => "Reset Workspace Trust",
             Self::SplitEditor => "Toggle Split Editor",
             Self::SwapSplit => "Switch Split Pane",
             Self::GitChanges => "Show Git Changes",
@@ -144,6 +151,8 @@ impl Command {
             Self::SwitchTheme => "Switch Color Theme",
             #[cfg(target_os = "macos")]
             Self::ToggleMarkdownPreview => "Toggle Markdown Preview",
+            #[cfg(target_os = "macos")]
+            Self::ToggleRemoteMarkdownImages => "Toggle Remote Markdown Images",
             Self::ToggleTerminal => "Toggle Terminal Panel",
             Self::NewTerminal => "New Terminal",
             Self::OpenTerminal => "Open in Terminal",
@@ -207,6 +216,10 @@ impl Editor {
             Command::ToggleMarkdownPreview => {
                 self.markdown_preview.is_some() || self.markdown_path().is_some()
             }
+            #[cfg(target_os = "macos")]
+            Command::ToggleRemoteMarkdownImages => {
+                self.markdown_preview.is_some() && self.markdown_path().is_some()
+            }
             _ => true,
         }
     }
@@ -237,6 +250,7 @@ impl Editor {
                 self.run_code_tool(crate::definition::semantic::tools::Action::References)
             }
             Command::RenameSymbol => self.rename_prompt(),
+            Command::ResetWorkspaceTrust => self.reset_workspace_trust(),
             Command::SplitEditor => self.toggle_split(),
             Command::SwapSplit => self.swap_split(),
             Command::GitChanges => self.show_git_changes(),
@@ -271,6 +285,8 @@ impl Editor {
                     .event_proxy
                     .send_event(Wake::ToggleMarkdownPreview(self.window.id()));
             }
+            #[cfg(target_os = "macos")]
+            Command::ToggleRemoteMarkdownImages => self.toggle_remote_markdown_images(),
             Command::ToggleTerminal => self.toggle_terminal(),
             Command::NewTerminal => self.new_terminal(),
             Command::OpenTerminal => self.launch_terminal(),

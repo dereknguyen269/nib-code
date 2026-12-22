@@ -485,10 +485,19 @@ pub fn resolve(
     name: &str,
     root: Option<&Path>,
     open: HashMap<PathBuf, Option<String>>,
+    trusted_root: Option<&Path>,
 ) -> Lookup {
     let (path, source, _) = current;
-    semantic::lookup(path, source, position, language, root, &open)
-        .unwrap_or_else(|| lookup(current, language, name, root, open))
+    if let Some(approved_root) = trusted_root {
+        let scope = semantic::ToolScope {
+            workspace: root,
+            approved_root,
+        };
+        if let Some(result) = semantic::lookup(path, source, position, language, scope, &open) {
+            return result;
+        }
+    }
+    lookup(current, language, name, root, open)
 }
 
 pub fn utf16_to_byte(line: &str, character: usize) -> Option<usize> {

@@ -195,6 +195,14 @@ impl Editor {
             .filter(|root| path.starts_with(root))
             .max_by_key(|root| root.components().count())
             .cloned();
+        let Some(trusted_root) = self.authorize_language_tool(&path, root.as_deref(), language)
+        else {
+            self.tabs.active.status_error = Some(
+                "Language tools require a trusted project. Use Reset Workspace Trust to change your choice.".into(),
+            );
+            self.window.request_redraw();
+            return;
+        };
         let mut open = Vec::new();
         let mut versions = HashMap::new();
         for index in 0..self.tabs.len() {
@@ -238,7 +246,10 @@ impl Editor {
                 &source.to_string(),
                 (line, col),
                 language,
-                root.as_deref(),
+                definition::semantic::ToolScope {
+                    workspace: root.as_deref(),
+                    approved_root: &trusted_root,
+                },
                 &open,
                 &action,
             );

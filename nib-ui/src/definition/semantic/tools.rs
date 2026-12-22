@@ -42,11 +42,11 @@ pub fn request(
     text: &str,
     position: (usize, usize),
     language: Language,
-    workspace: Option<&Path>,
+    scope: ToolScope<'_>,
     open: &HashMap<PathBuf, Option<String>>,
     action: &Action,
 ) -> Result<Reply, String> {
-    let session = session(path, text, language, workspace, open, true).ok_or_else(|| {
+    let session = session(path, text, language, scope, open, true).ok_or_else(|| {
         "Language server unavailable. Install gopls, Ruby LSP, rust-analyzer, or TypeScript's language tools for this file.".to_owned()
     })?;
     let reply = if session.tsserver {
@@ -442,7 +442,10 @@ greet()
                 text,
                 position,
                 Language::JavaScript,
-                Some(root),
+                ToolScope {
+                    workspace: Some(root),
+                    approved_root: &root.canonicalize().unwrap(),
+                },
                 &HashMap::new(),
                 &action,
             )
@@ -472,6 +475,40 @@ gre
     }
 
     #[test]
+    #[ignore = "requires rust-analyzer, rustfmt and a Rust toolchain"]
+    fn rust_language_tools_format_unsaved_source() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"nib-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let path = root.join("src/main.rs");
+        fs::write(&path, "fn main() {}\n").unwrap();
+        let source = "fn main(){let x=1;println!(\"{x}\");}\n";
+        let result = request(
+            &path,
+            source,
+            (0, 0),
+            Language::Rust,
+            ToolScope {
+                workspace: Some(root),
+                approved_root: &root.canonicalize().unwrap(),
+            },
+            &HashMap::new(),
+            &Action::Format {
+                tab_size: 4,
+                spaces: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, Reply::Edits(edits) if !edits.is_empty()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fn main() {}\n");
+    }
+
+    #[test]
     #[ignore = "requires an installed gopls and Go toolchain"]
     fn go_language_tools_work_on_unsaved_source() {
         let project = tempfile::tempdir().unwrap();
@@ -490,7 +527,10 @@ gre
                 text,
                 position,
                 Language::Go,
-                Some(root),
+                ToolScope {
+                    workspace: Some(root),
+                    approved_root: &root.canonicalize().unwrap(),
+                },
                 &HashMap::new(),
                 &action,
             )

@@ -267,36 +267,41 @@ pub fn scan_files(root: &Path) -> (Vec<PathBuf>, bool) {
 
 pub fn scan_folders(roots: &[PathBuf]) -> (Vec<PathBuf>, bool) {
     const ENTRY_LIMIT: usize = 20_000;
+    let Some((first, others)) = roots.split_first() else {
+        return (Vec::new(), false);
+    };
+    let mut walker = ignore::WalkBuilder::new(first);
+    for root in others {
+        walker.add(root);
+    }
+    walker
+        .hidden(false)
+        .follow_links(false)
+        .require_git(false)
+        .git_global(false)
+        .add_custom_ignore_filename(".nibignore")
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_some_and(|kind| kind.is_dir())
+                || !entry.file_name().to_str().is_some_and(ignored_directory)
+        });
     let mut files = Vec::new();
-    let mut folders: std::collections::VecDeque<_> = roots.iter().cloned().collect();
-    let mut scanned = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
     let mut visited = 0;
-    'folders: while let Some(folder) = folders.pop_front() {
-        if !scanned.insert(folder.clone()) {
+    for entry in walker.build().flatten() {
+        let path = entry.path().to_path_buf();
+        if entry.depth() == 0 || !seen.insert(path.clone()) {
             continue;
         }
-        let Ok(children) = fs::read_dir(folder) else {
-            continue;
-        };
-        for entry in children.flatten() {
-            if visited == ENTRY_LIMIT {
-                break 'folders;
-            }
-            visited += 1;
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if kind.is_dir() {
-                if !entry.file_name().to_str().is_some_and(ignored_directory) {
-                    folders.push_back(path);
-                }
-            } else if kind.is_file() {
-                files.push(path);
-            }
+        if visited == ENTRY_LIMIT {
+            return (files, true);
+        }
+        visited += 1;
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            files.push(path);
         }
     }
-    (files, visited == ENTRY_LIMIT)
+    (files, false)
 }
 
 pub fn relocated_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
@@ -406,6 +411,41 @@ mod tests {
         let (files, limited) = scan_folders(&[root.path().to_path_buf()]);
         assert!(!limited);
         assert_eq!(files, vec![root.path().join("src/main.rs")]);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_scan_honors_gitignore_nested_rules_and_nibignore() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        fs::create_dir_all(dir.join("src"))?;
+        fs::write(dir.join(".gitignore"), "*.secret\n!keep.secret\n")?;
+        fs::write(dir.join(".nibignore"), "local-only.txt\n")?;
+        fs::write(dir.join("src/.gitignore"), "nested.txt\n")?;
+        for path in [
+            "a.secret",
+            "keep.secret",
+            "local-only.txt",
+            "src/nested.txt",
+            "src/main.rs",
+            ".editorconfig",
+        ] {
+            fs::write(dir.join(path), "text")?;
+        }
+        let (files, limited) = scan_folders(&[dir.to_path_buf()]);
+        assert!(!limited);
+        for excluded in ["a.secret", "local-only.txt", "src/nested.txt"] {
+            assert!(
+                !files.contains(&dir.join(excluded)),
+                "{excluded} was not excluded"
+            );
+        }
+        for included in ["keep.secret", "src/main.rs", ".editorconfig"] {
+            assert!(
+                files.contains(&dir.join(included)),
+                "{included} was excluded"
+            );
+        }
         Ok(())
     }
 

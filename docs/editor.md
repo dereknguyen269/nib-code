@@ -103,15 +103,21 @@ the current window’s projects by filename, relative path, or an abbreviation. 
 **Enter** to open a result. Quick open searches recent files when there is no
 workspace. Workspace search skips `.git`, `node_modules`, `target`, `.venv`, and
 common generated/cache folders such as `tmp`, `log`, `vendor`, `dist`, and `build`.
+It also honors nested `.gitignore`, `.ignore`, and repository-local Git excludes.
+Add a `.nibignore` file to any project folder for Nib-specific exclusions using
+Git ignore syntax (for example, `secrets/` or `*.generated.ts`).
+Hidden files are included unless excluded by an ignore rule. Open unsaved
+buffers override disk content only for included files. Close and reopen search
+after changing ignore files.
 
 Press **⌘Shift+F**, or choose **File → Find in Project…**,
 to search text across every project in the window. Type a keyword, use **↑/↓**
 to browse matches, and press **Enter** to open the file and select the match.
 Search defaults to literal, case-insensitive matching, includes unsaved edits in open files, and
 shows a file, line, column, and preview for each match. With no project open, it
-searches named open tabs. It skips binary/non-UTF-8 files and files over 2 MiB,
+searches named open tabs regardless of workspace ignore rules. It skips binary/non-UTF-8 files and files over 2 MiB,
 and uses the same excluded folders as Quick Open. Searches are bounded to 20,000
-filesystem entries, 128 MiB of text, and 1,000 matches. The status bar reports
+non-ignored filesystem entries, 128 MiB of text, and 1,000 matches. The status bar reports
 when the scan or match limit is reached. Narrow the keyword to refine results.
 
 Press **⌘Shift+P** or type `>` in Quick Open
@@ -142,8 +148,14 @@ the **File** menu with the caret on a symbol.
 
 Nib can use installed language tools for Go, Rust, Ruby, and
 JavaScript/TypeScript. It can use the
-TypeScript server bundled with VS Code when Node.js is available. This lets
-Nib resolve imported aliases, distinguish same-named declarations, and use
+TypeScript server bundled with VS Code when Node.js is available. The first
+request to launch an external language tool asks whether you trust the exact
+project folder for the current window session. Tools can run build
+scripts or plugins, so choose **Restricted Mode** for unfamiliar repositories.
+Go to Definition still uses Nib's text-based fallback in restricted mode.
+Use **File → Reset Workspace Trust** to clear choices for future requests; trust
+is not saved across launches. Trusted language tools let Nib resolve imported
+aliases, distinguish same-named declarations, and use
 unsaved edits from open tabs.
 
 When a language tool is unavailable or returns no target, Nib searches
@@ -181,9 +193,12 @@ as you edit, including unsaved changes. It follows the active Markdown tab and
 renders tables, task lists, code blocks, and images. Preview supports Markdown
 files up to 2 MiB. Drag the divider between source and preview to resize the
 panes. Use the preview’s **×** button or the same shortcut to close it. Rendering
-uses the system `libcmark-gfm` library and WebKit. The preview displays local,
-embedded, and remote images, including images written as HTML (`<img>` tags);
-scripts in the document are blocked.
+uses the system `libcmark-gfm` library and WebKit. The preview displays local and embedded Markdown images by default.
+Raw HTML is omitted, scripts and external navigation inside the embedded view
+are blocked, and remote images do not load automatically. Use
+**View → Toggle Remote Markdown Images** to explicitly allow HTTPS images
+for the current Markdown file until the preview closes; toggle again to disable.
+Ordinary external links open in your browser only when clicked.
 
 Choose **Nib → Settings…** on macOS or press **⌘,** to change the color theme
 and text size across open windows. The **View** menu offers **Color Theme:

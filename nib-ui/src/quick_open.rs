@@ -96,13 +96,11 @@ impl QuickOpen {
         std::thread::spawn(move || {
             let open = open();
             let (mut paths, limited) = scan_folders(&roots);
-            paths.extend(
-                open.keys()
-                    .filter(|path| {
-                        roots.is_empty() || roots.iter().any(|root| path.starts_with(root))
-                    })
-                    .cloned(),
-            );
+            // Open buffers override disk content for included paths, but
+            // must not bypass ignore rules or the scan limit.
+            if roots.is_empty() {
+                paths.extend(open.keys().cloned());
+            }
             paths.sort_unstable();
             paths.dedup();
             while let Ok(mut request) = queries.recv() {
@@ -658,11 +656,9 @@ fn scan_functions(
     mut open: HashMap<PathBuf, Option<String>>,
 ) -> (Vec<Entry>, bool) {
     let (mut paths, limited) = scan_folders(roots);
-    paths.extend(
-        open.keys()
-            .filter(|path| roots.is_empty() || roots.iter().any(|root| path.starts_with(root)))
-            .cloned(),
-    );
+    if roots.is_empty() {
+        paths.extend(open.keys().cloned());
+    }
     paths.sort_unstable();
     paths.dedup();
     let mut entries = Vec::new();
@@ -762,6 +758,28 @@ mod tests {
             assert_eq!(&source[found.start..found.end], text);
         }
         assert!(picker.results[2].label.starts_with("second/other.txt:1:1"));
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_open_buffers_do_not_bypass_workspace_search_rules() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_path_buf();
+        let ignored = root.join("private.txt");
+        let included = root.join("source.txt");
+        std::fs::write(root.join(".nibignore"), "private.txt\n")?;
+        std::fs::write(&ignored, "needle")?;
+        std::fs::write(&included, "on disk")?;
+        let open = HashMap::from([
+            (ignored, Some("needle unsaved".into())),
+            (included.clone(), Some("needle unsaved".into())),
+        ]);
+        let mut picker = QuickOpen::text(vec![root], move || open, || {});
+        picker.query = "needle".into();
+        picker.filter();
+        wait_for_text(&mut picker);
+        assert_eq!(picker.results.len(), 1);
+        assert_eq!(picker.results[0].path, included);
         Ok(())
     }
 
