@@ -13,17 +13,18 @@ snapshots for unsaved work.
   auto-close, line comments, `.editorconfig` indentation, and one undo
   operation per user-visible edit.
 - **Search** — incremental find and replace in a file, quick open by filename,
-  find and replace across the workspace, and a command palette.
+  ignore-aware find and replace across the workspace, and a command palette.
 - **Code navigation** — syntax highlighting for common languages, go to
   definition, Find References, Show Completions, Rename Symbol, diagnostics,
   and formatting via installed language tools (gopls, rust-analyzer, Ruby LSP,
-  and the TypeScript server).
+  and the TypeScript server), with per-window project trust.
 - **Workspace** — multiple project folders per window, Git branch in the
   header, a gutter showing changes against HEAD, and a file tree with
   rename, move, and delete.
 - **Built-in terminal** — multiple login-shell sessions with ANSI colors,
   tab completion, history, and 5,000 lines of scrollback.
-- **Markdown preview** — a live HTML preview beside the source on macOS.
+- **Markdown preview** — a live preview beside the source on macOS, with remote
+  images disabled by default.
 
 ## Get started
 
@@ -93,7 +94,8 @@ cargo run --release -p nib-core --example perf
 
 The [CI workflow](.github/workflows/ci.yml) runs formatting, Clippy, tests, and
 packaging on Apple Silicon and Intel Macs for pushes to `main`, release tags, and
-manual runs on those refs. Follow the [macOS verification checklist](docs/macos-checks.md)
+manual runs on those refs. A separate main-branch job exercises installed Go,
+Rust, Ruby, and TypeScript language tools. Follow the [macOS verification checklist](docs/macos-checks.md)
 for rendering or input changes. See [AGENTS.md](AGENTS.md) for coding style and
 testing conventions.
 

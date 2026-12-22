@@ -1,5 +1,6 @@
+use super::preview_policy::{allow_internal_navigation, LOCAL_IMAGES_CSP, REMOTE_IMAGES_CSP};
 use super::*;
-use objc2::{define_class, msg_send, rc::Retained, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, rc::Retained, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSView, NSWorkspace};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
 use objc2_web_kit::{
@@ -16,20 +17,8 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 const PREVIEW_DELAY: Duration = Duration::from_millis(180);
 const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const PREVIEW_CSS: &str = include_str!("markdown.css");
-// Images may load from local files, data URIs, or the network so documents
-// that reference hosted images render as authored; the preview is opened
-// deliberately by the user. Everything else stays blocked: `default-src
-// 'none'` and the absence of a `script-src` directive keep scripts (including
-// inline handlers from raw HTML) inert, and forms cannot submit.
-const PREVIEW_CSP: &str =
-    "default-src 'none'; img-src file: data: http: https:; style-src 'unsafe-inline'; form-action 'none'";
-
-// cmark-gfm render option that emits raw HTML instead of escaping it, so
-// HTML images (`<img>`, `<picture>`) render like Markdown images instead of
-// showing as text. Script execution from that HTML is prevented by the CSP
-// above, and link activation is gated by the navigation delegate.
-const CMARK_OPT_UNSAFE: c_int = 1 << 17;
-
+// Render with cmark's safe defaults. Raw HTML (including meta refresh,
+// script, iframe, and event handlers) is not part of the preview.
 type CmarkPtr = *mut c_void;
 
 struct Cmark {
@@ -102,7 +91,7 @@ fn markdown_html(source: &str) -> Option<String> {
         let html = if root.is_null() {
             None
         } else {
-            let output = (api.render_html)(root, CMARK_OPT_UNSAFE, (api.extensions)(parser));
+            let output = (api.render_html)(root, 0, (api.extensions)(parser));
             let html = if output.is_null() {
                 None
             } else {
@@ -121,6 +110,7 @@ fn markdown_html(source: &str) -> Option<String> {
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = RefCell<Option<String>>]
     struct PreviewNavigation;
 
     unsafe impl NSObjectProtocol for PreviewNavigation {}
@@ -137,9 +127,8 @@ define_class!(
             // SAFETY: WebKit supplies these objects on the main thread and
             // requires the decision block to be called once per navigation.
             let policy = unsafe {
-                if action.navigationType() != WKNavigationType::LinkActivated {
-                    Policy::Allow
-                } else if let Some(url) = action.request().URL() {
+                if let Some(url) = action.request().URL() {
+                    let link = action.navigationType() == WKNavigationType::LinkActivated;
                     let destination = url.absoluteString().map(|text| text.to_string());
                     let page = web_view.URL().and_then(|url| url.absoluteString());
                     let same_page = destination
@@ -150,12 +139,19 @@ define_class!(
                                 page.to_string().split('#').next() == Some(base)
                             })
                         });
-                    if same_page {
+                    if destination
+                        .as_deref()
+                        .is_some_and(|href| allow_internal_navigation(
+                            href, link, same_page, self.ivars().borrow().as_deref()
+                        ))
+                    {
                         Policy::Allow
                     } else {
-                        if url.scheme().is_some_and(|scheme| {
-                            matches!(scheme.to_string().as_str(), "http" | "https")
-                        }) {
+                        if link
+                            && url.scheme().is_some_and(|scheme| {
+                                matches!(scheme.to_string().as_str(), "http" | "https")
+                            })
+                        {
                             NSWorkspace::sharedWorkspace().openURL(&url);
                         }
                         Policy::Cancel
@@ -174,8 +170,10 @@ pub(super) struct Preview {
     fraction: f32,
     pub(super) drag_offset: Option<f32>,
     web_view: Retained<WKWebView>,
-    _navigation: Retained<PreviewNavigation>,
+    navigation: Retained<PreviewNavigation>,
     loaded_path: Option<PathBuf>,
+    remote_images_for: Option<PathBuf>,
+    loaded_remote_images: bool,
     pending: Option<Instant>,
     rendering: bool,
 }
@@ -189,8 +187,12 @@ impl Preview {
         let main = MainThreadMarker::new().ok_or("Main thread unavailable")?;
         // SAFETY: winit owns this NSView for the lifetime of the window.
         let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-        let navigation: Retained<PreviewNavigation> =
-            unsafe { msg_send![PreviewNavigation::alloc(main), init] };
+        let navigation: Retained<PreviewNavigation> = unsafe {
+            msg_send![
+                super(PreviewNavigation::alloc(main).set_ivars(RefCell::new(None))),
+                init
+            ]
+        };
         // SAFETY: the parent view and all WebKit objects are on the main thread.
         let web_view = unsafe {
             let config = WKWebViewConfiguration::new(main);
@@ -213,8 +215,10 @@ impl Preview {
             fraction: 0.5,
             drag_offset: None,
             web_view,
-            _navigation: navigation,
+            navigation,
             loaded_path: None,
+            remote_images_for: None,
+            loaded_remote_images: false,
             pending: Some(Instant::now()),
             rendering: false,
         })
@@ -230,12 +234,22 @@ impl Preview {
         } else {
             "light"
         };
+        let allow_remote = path.is_some() && self.remote_images_for.as_deref() == path;
+        let csp = if allow_remote {
+            REMOTE_IMAGES_CSP
+        } else {
+            LOCAL_IMAGES_CSP
+        };
         // Keep the browser document and its scroll position while editing one
         // file. A new file needs a new base URL for relative image paths.
         // SAFETY: this method runs on the main thread. JSON quotes the generated
         // HTML as a JavaScript string before it is assigned to the preview.
         unsafe {
-            if path.is_some() && self.loaded_path.as_deref() == path && !self.web_view.isLoading() {
+            if path.is_some()
+                && self.loaded_path.as_deref() == path
+                && self.loaded_remote_images == allow_remote
+                && !self.web_view.isLoading()
+            {
                 let body = serde_json::to_string(body).expect("HTML string is serializable");
                 let script = format!(
                     "document.documentElement.className = '{theme_name}'; document.querySelector('main').innerHTML = {body};"
@@ -251,13 +265,18 @@ impl Preview {
                 });
                 let page = format!(
                     r#"<!doctype html><html class="{theme_name}"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="{PREVIEW_CSP}">
+<meta http-equiv="Content-Security-Policy" content="{csp}">
 <meta name="viewport" content="width=device-width, initial-scale=1"><style>{PREVIEW_CSS}</style>
 </head><body><main>{body}</main></body></html>"#
                 );
+                *self.navigation.ivars().borrow_mut() = base
+                    .as_ref()
+                    .and_then(|url| url.absoluteString())
+                    .map(|url| url.to_string());
                 self.web_view
                     .loadHTMLString_baseURL(&NSString::from_str(&page), base.as_deref());
                 self.loaded_path = path.map(Path::to_owned);
+                self.loaded_remote_images = allow_remote;
             }
         }
     }
@@ -425,6 +444,33 @@ impl Editor {
         self.window.request_redraw();
     }
 
+    pub(super) fn toggle_remote_markdown_images(&mut self) {
+        let Some(path) = self.markdown_path().map(Path::to_owned) else {
+            return;
+        };
+        let Some(preview) = &mut self.markdown_preview else {
+            return;
+        };
+        if preview.remote_images_for.as_ref() == Some(&path) {
+            preview.remote_images_for = None;
+        } else {
+            let allow = rfd::MessageDialog::new()
+                .set_parent(&*self.window)
+                .set_title("Load remote images?")
+                .set_description("Hosted images can reveal your IP address and request details to their hosts. Enable HTTPS images for this Markdown file until the preview is closed?")
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes;
+            if !allow {
+                return;
+            }
+            preview.remote_images_for = Some(path);
+        }
+        unsafe { preview.web_view.stopLoading() };
+        preview.pending = Some(Instant::now());
+        self.window.request_redraw();
+    }
+
     pub(super) fn schedule_markdown_preview(&mut self) {
         if let Some(preview) = &mut self.markdown_preview {
             preview.pending = Some(Instant::now() + PREVIEW_DELAY);
@@ -535,26 +581,22 @@ mod tests {
     }
 
     #[test]
-    fn preview_csp_allows_images_but_blocks_scripts() {
-        assert!(PREVIEW_CSP.contains("img-src file: data: http: https:;"));
-        // No script-src allowance: scripts and inline handlers fall back to
-        // `default-src 'none'`, so raw HTML from a document stays inert.
-        assert!(PREVIEW_CSP.contains("default-src 'none';"));
-        assert!(!PREVIEW_CSP.contains("script-src"));
-        assert!(!PREVIEW_CSP.contains("'unsafe-inline' script"));
-    }
-
-    #[test]
-    fn renders_markdown_and_html_images() {
+    fn renders_markdown_images_but_omits_raw_html() {
         let html = markdown_html(
             "![Diagram](./doc.png)\n\n<img src=\"./chart.png\" alt=\"Chart\" width=\"400\">\n\n![Remote](https://example.com/pic.png)",
         )
         .unwrap();
         assert!(html.contains("src=\"./doc.png\""), "{html}");
-        assert!(html.contains("<img src=\"./chart.png\""), "{html}");
+        assert!(!html.contains("<img src=\"./chart.png\""), "{html}");
         assert!(
             html.contains("src=\"https://example.com/pic.png\""),
             "{html}"
         );
+    }
+    #[test]
+    fn raw_markup_cannot_redirect_the_preview() {
+        let html = markdown_html("<meta http-equiv=\"refresh\" content=\"0;url=https://example.com\">\n\n<script>alert(1)</script>").unwrap();
+        assert!(!html.contains("<meta"));
+        assert!(!html.contains("<script"));
     }
 }

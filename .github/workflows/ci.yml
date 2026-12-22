@@ -127,6 +127,42 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+  language-tools:
+    name: Language tool integration (macOS)
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+      - name: Install the language tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component rust-analyzer --component rust-src --component rustfmt
+          rustup default stable
+          go install golang.org/x/tools/gopls@v0.25.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          npm install --global --ignore-scripts typescript@5.9.3
+          gem install ruby-lsp --version 0.26.11 --no-document
+      - name: Run the real language-server tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v gopls tsserver ruby-lsp rust-analyzer
+          cargo test --locked -p nib-ui definition::semantic -- --ignored --test-threads=1
+
   release:
     name: Publish GitHub Release
     needs: macos

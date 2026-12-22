@@ -17,15 +17,22 @@ pub mod tools;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The exact project directory approved by the user for this request.
+#[derive(Clone, Copy)]
+pub(crate) struct ToolScope<'a> {
+    pub workspace: Option<&'a Path>,
+    pub approved_root: &'a Path,
+}
+
 pub fn lookup(
     path: &Path,
     text: &str,
     position: (usize, usize),
     language: Language,
-    workspace: Option<&Path>,
+    scope: ToolScope<'_>,
     open: &HashMap<PathBuf, Option<String>>,
 ) -> Option<Lookup> {
-    let session = session(path, text, language, workspace, open, false)?;
+    let session = session(path, text, language, scope, open, false)?;
     let child = &session.server;
     let uri = session.uri;
     let (line, character) = position;
@@ -84,11 +91,18 @@ fn session(
     path: &Path,
     text: &str,
     language: Language,
-    workspace: Option<&Path>,
+    scope: ToolScope<'_>,
     open: &HashMap<PathBuf, Option<String>>,
     tools: bool,
 ) -> Option<Session> {
-    let root = project_root(path, workspace, language)?;
+    // Recheck immediately before launch: the root and its symlinks may have
+    // changed since consent was given. Pass the approved canonical directory
+    // rather than following a possibly replaced workspace symlink.
+    let root = canonical_project_root(path, scope.workspace, language)?;
+    if root != scope.approved_root {
+        return None;
+    }
+    let root = root.as_path();
     let dirs = tool_directories();
     let (mut command, tsserver) = server_command(&dirs, language)?;
     // Ruby's indexer expects a Bundler context even for standalone scripts.
@@ -102,7 +116,9 @@ fn session(
     };
     let child = Server::start(command, &dirs, root, !tsserver).ok()?;
     let open = open.iter().filter_map(|(path, source)| {
-        path.starts_with(root)
+        path.canonicalize()
+            .ok()?
+            .starts_with(root)
             .then_some((path.as_path(), source.as_deref()?))
     });
     let uri = Url::from_file_path(path).ok()?.to_string();
@@ -190,6 +206,19 @@ fn unique_target(mut targets: impl Iterator<Item = (PathBuf, usize, usize)>) -> 
     }
     let (path, line, character) = target;
     Some(Lookup::Resolved(path, line, character))
+}
+
+/// Resolve exactly the directory a language server would start in.
+pub(crate) fn canonical_project_root(
+    path: &Path,
+    workspace: Option<&Path>,
+    language: Language,
+) -> Option<PathBuf> {
+    let root = project_root(path, workspace, language)?
+        .canonicalize()
+        .ok()?;
+    let actual = path.canonicalize().ok()?;
+    (root.is_dir() && actual.starts_with(&root)).then_some(root)
 }
 
 fn project_root<'a>(
@@ -471,6 +500,44 @@ mod tests {
         assert_eq!(super::super::utf16_to_byte("🌱 café", 1), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn project_trust_does_not_follow_source_symlink_outside_root() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        let outside = folder.path().join("outside.rs");
+        fs::write(&outside, "fn main() {}").unwrap();
+        let link = root.join("outside.rs");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(canonical_project_root(&link, Some(&root), Language::Rust).is_none());
+    }
+
+    #[test]
+    fn mismatched_trust_scope_is_rejected_before_server_launch() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let other_root = folder.path().join("other");
+        fs::create_dir(&other_root).unwrap();
+        let file = root.join("main.rs");
+        fs::write(&file, "fn main() {}").unwrap();
+        let scope = ToolScope {
+            workspace: Some(&root),
+            approved_root: &other_root,
+        };
+        assert!(session(
+            &file,
+            "fn main() {}",
+            Language::Rust,
+            scope,
+            &HashMap::new(),
+            false
+        )
+        .is_none());
+    }
+
     #[test]
     #[ignore = "requires gopls, Ruby LSP, and a TypeScript server"]
     fn language_servers_disambiguate_functions_and_classes() {
@@ -565,6 +632,7 @@ mod tests {
                 symbol,
                 Some(root),
                 open,
+                canonical_project_root(&path, Some(root), language).as_deref(),
             );
             assert!(
                 matches!(result, Lookup::Resolved(ref path, line, _) if path.ends_with(target)
