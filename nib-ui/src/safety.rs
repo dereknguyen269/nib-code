@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 pub fn support_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
@@ -84,20 +84,73 @@ pub fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
+    atomic_write_with_mode(path, false, write)
+}
+
+/// App-owned state must remain private, including when replacing an older
+/// snapshot written with more permissive permissions.
+pub fn atomic_write_private(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    atomic_write_with_mode(path, true, write)
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)?;
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Private storage must be a real directory",
+        ));
+    }
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Also protect pre-existing snapshots that were created by earlier versions.
+pub fn protect_private_storage() -> io::Result<()> {
+    let root = support_dir();
+    private_dir(&root)?;
+    for name in ["drafts", "recovery"] {
+        let dir = root.join(name);
+        if dir.exists() {
+            private_dir(&dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write_with_mode(
+    path: &Path,
+    private: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    fs::create_dir_all(parent)?;
+    if private {
+        private_dir(parent)?;
+    } else {
+        fs::create_dir_all(parent)?;
+    }
     let mut n = 0u32;
     let (tmp, mut file) = loop {
         let candidate = parent.join(format!(".{name}.nib-{}-{n}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // Never expose data while the temp file is being written, even when
+        // the final destination is an existing world-readable document.
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&candidate) {
             Ok(f) => break (candidate, f),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
             Err(e) => return Err(e),
@@ -106,15 +159,17 @@ pub fn atomic_write(
     // A hard-linked file must keep its inode, or the other names silently
     // stop seeing edits when the temp file is renamed over it.
     #[cfg(unix)]
-    let hard_linked = fs::metadata(path).is_ok_and(|meta| meta.nlink() > 1);
+    let hard_linked = !private && fs::metadata(path).is_ok_and(|meta| meta.nlink() > 1);
     #[cfg(not(unix))]
     let hard_linked = false;
     let result = (|| {
         write(&mut file)?;
         file.flush()?;
         file.sync_all()?;
-        if let Ok(meta) = fs::metadata(path) {
-            fs::set_permissions(&tmp, meta.permissions())?;
+        if !private {
+            if let Ok(meta) = fs::metadata(path) {
+                fs::set_permissions(&tmp, meta.permissions())?;
+            }
         }
         if hard_linked {
             // The temp file is fully written and synced first, so a failed
@@ -131,7 +186,9 @@ pub fn atomic_write(
             fs::remove_file(&tmp)?;
             return Ok(());
         }
-        copy_xattrs_and_acl(path, &tmp);
+        if !private {
+            copy_xattrs_and_acl(path, &tmp);
+        }
         fs::rename(&tmp, path)?;
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
@@ -195,14 +252,59 @@ pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
     Ok((m.len(), m.modified().ok()))
 }
 
-pub fn is_newer(a: FileStamp, b: FileStamp) -> bool {
-    matches!((a.1, b.1), (Some(a), Some(b)) if a > b)
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn temp_permissions_are_private_before_writing_and_existing_mode_is_preserved() -> io::Result<()>
+    {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("document.txt");
+        fs::write(&path, "old")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+        atomic_write(&path, |file| {
+            assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+            file.write_all(b"new")
+        })?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o640);
+        assert_eq!(fs::read_to_string(&path)?, "new");
+        Ok(())
+    }
+
+    #[test]
+    fn private_snapshot_replaces_old_permissive_permissions() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let parent = folder.path().join("recovery");
+        fs::create_dir(&parent)?;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
+        let path = parent.join("secret.txt");
+        fs::write(&path, "old secret")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        atomic_write_private(&path, |file| {
+            assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+            file.write_all(b"new secret")
+        })?;
+        assert_eq!(fs::metadata(&parent)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&path)?, "new secret");
+        Ok(())
+    }
+
+    #[test]
+    fn private_snapshot_does_not_follow_a_symlink() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let target = folder.path().join("original.txt");
+        let link = folder.path().join("snapshot.txt");
+        fs::write(&target, "original")?;
+        symlink(&target, &link)?;
+        atomic_write_private(&link, |file| file.write_all(b"snapshot"))?;
+        assert_eq!(fs::read_to_string(&target)?, "original");
+        assert!(!fs::symlink_metadata(&link)?.is_symlink());
+        assert_eq!(fs::read_to_string(&link)?, "snapshot");
+        Ok(())
+    }
 
     #[test]
     fn atomic_save_updates_the_target_and_keeps_the_link() -> io::Result<()> {

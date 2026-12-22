@@ -116,7 +116,7 @@ impl Settings {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        safety::atomic_write(&Self::config_path(), |file| {
+        safety::atomic_write_private(&Self::config_path(), |file| {
             file.write_all(self.to_json().as_bytes())
         })
     }

@@ -329,17 +329,11 @@ impl Document {
                 .and_then(safety::NamedRecovery::claim);
         }
         let target = self.recovery_path().unwrap_or_else(|| {
-            let time = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let path = safety::support_dir()
-                .join("drafts")
-                .join(format!("{time}-{}.txt", std::process::id()));
+            let path = new_draft_path();
             self.draft_recovery = Some(path.clone());
             path
         });
-        safety::atomic_save(&self.buffer, &target)?;
+        safety::atomic_write_private(&target, |file| self.buffer.write_to(file))?;
         self.recovery_revision = Some(self.buffer.revision());
         Ok(true)
     }
@@ -1987,33 +1981,39 @@ impl Editor {
         let Some(recovery) = safety::NamedRecovery::claim(safety::recovery_path(path)) else {
             return;
         };
-        let (Some(disk), Ok(meta)) = (self.tabs.active.file_stamp, fs::metadata(recovery.path()))
-        else {
-            return;
-        };
-        if !safety::is_newer((meta.len(), meta.modified().ok()), disk) {
-            let _ = fs::remove_file(recovery.path());
+        if !fs::symlink_metadata(recovery.path()).is_ok_and(|meta| meta.is_file()) {
             return;
         }
-        if rfd::MessageDialog::new()
+        // A newer disk timestamp is not evidence that the unsaved snapshot was
+        // saved or superseded: Git, another editor, or sync can change the file.
+        let choice = rfd::MessageDialog::new()
             .set_parent(&*self.window)
             .set_title("Recovered changes")
-            .set_description(format!("Keep recovered changes for {}?", path.display()))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            == rfd::MessageDialogResult::Yes
-        {
-            if let Ok(buffer) = Buffer::open_path(recovery.path()) {
-                self.tabs.active.buffer = buffer;
-                self.tabs.active.saved_revision = usize::MAX;
-                self.tabs.active.recovery_revision = Some(self.tabs.active.buffer.revision());
-                self.tabs.active.named_recovery = Some(recovery);
-                self.tabs.active.read_only = false;
-                self.tabs.active.status_error = Some("recovered changes; save to keep them".into());
-                self.cache.clear();
+            .set_description(format!(
+                "Unsaved recovery exists for {}. Open a separate recovered copy? The disk file will stay unchanged.",
+                path.display()
+            ))
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                "Recover Copy".into(),
+                "Discard Snapshot".into(),
+                "Keep for Later".into(),
+            ))
+            .show();
+        use rfd::MessageDialogResult::{Custom, No, Yes};
+        if choice == Yes || matches!(&choice, Custom(label) if label == "Recover Copy") {
+            let result = recover_named_copy(recovery.path(), path, new_draft_path());
+            match result {
+                Ok(draft) => self.add_tab(draft, false),
+                Err(err) => {
+                    self.tabs.active.status_error =
+                        Some(format!("Recovery kept on disk; could not open copy: {err}"));
+                    self.window.request_redraw();
+                }
             }
-        } else {
-            let _ = fs::remove_file(recovery.path());
+        } else if choice == No || matches!(&choice, Custom(label) if label == "Discard Snapshot") {
+            if let Err(err) = fs::remove_file(recovery.path()) {
+                self.tabs.active.status_error = Some(format!("Could not discard recovery: {err}"));
+            }
         }
     }
 
@@ -2051,6 +2051,12 @@ impl Editor {
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+            // Recover Copy can already open a persisted draft before the
+            // startup draft scan runs; never offer or open it a second time.
+            .filter(|path| {
+                !(0..self.tabs.len())
+                    .any(|index| self.tabs.get(index).recovery_path().as_ref() == Some(path))
+            })
             .collect();
         paths.sort();
         if paths.is_empty()
@@ -4040,9 +4046,53 @@ fn window_theme(theme: Theme) -> winit::window::Theme {
     }
 }
 
+fn new_draft_path() -> PathBuf {
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    safety::support_dir()
+        .join("drafts")
+        .join(format!("{time}-{}.txt", std::process::id()))
+}
+
+/// Persist a separate draft before retiring the named snapshot. On any read
+/// or write error the original snapshot stays in place.
+fn recover_named_copy(
+    snapshot: &Path,
+    original: &Path,
+    destination: PathBuf,
+) -> std::io::Result<Document> {
+    let buffer = Buffer::open_path(snapshot)?;
+    let mut draft = Document::new(
+        buffer,
+        None,
+        false,
+        Some(format!(
+            "Recovered copy of {}. Save As to keep it.",
+            original.display()
+        )),
+    );
+    draft.saved_revision = usize::MAX;
+    draft.draft_recovery = Some(destination);
+    if !draft.save_recovery()? {
+        return Err(std::io::Error::other("recovery exceeds snapshot limit"));
+    }
+    // If cleanup fails, retain the original snapshot rather than risking data loss.
+    if let Err(err) = fs::remove_file(snapshot) {
+        draft.status_error = Some(format!(
+            "Recovered copy saved; original snapshot also retained: {err}"
+        ));
+    }
+    Ok(draft)
+}
+
 pub fn run(initial_path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let _ = crate::t0();
     mark("nib:process_start");
+    if let Err(err) = safety::protect_private_storage() {
+        eprintln!("could not protect Nib private storage: {err}");
+    }
     let event_loop = winit::event_loop::EventLoop::<Wake>::with_user_event().build()?;
     mark("nib:event_loop_created");
     crate::macos_open::install(event_loop.create_proxy());
@@ -4077,6 +4127,44 @@ mod tests {
             Selection::range(10, 22)
         );
         assert_eq!(extend_mouse_selection(anchor, Selection::caret(12)), anchor);
+    }
+
+    #[test]
+    fn recovery_keeps_newer_disk_contents_and_persists_the_unsaved_copy() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let snapshot = folder.path().join("snapshot.txt");
+        let original = folder.path().join("source.rs");
+        let destination = folder.path().join("drafts").join("recovered.txt");
+        fs::write(&snapshot, "unsaved edits")?;
+        fs::File::options()
+            .write(true)
+            .open(&snapshot)?
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))?;
+        fs::write(&original, "new disk contents")?;
+        assert!(fs::metadata(&original)?.modified()? > fs::metadata(&snapshot)?.modified()?);
+        let draft = recover_named_copy(&snapshot, &original, destination.clone())?;
+        assert_eq!(fs::read_to_string(&original)?, "new disk contents");
+        assert_eq!(fs::read_to_string(&destination)?, "unsaved edits");
+        assert_eq!(draft.buffer.text(), "unsaved edits");
+        assert!(draft.path.is_none());
+        assert!(draft.is_modified());
+        assert!(!snapshot.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_recovery_transfer_keeps_original_snapshot() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let snapshot = folder.path().join("snapshot.txt");
+        let original = folder.path().join("source.rs");
+        let destination = folder.path().join("not-a-file");
+        fs::write(&snapshot, "unsaved edits")?;
+        fs::write(&original, "disk contents")?;
+        fs::create_dir(&destination)?;
+        assert!(recover_named_copy(&snapshot, &original, destination).is_err());
+        assert_eq!(fs::read_to_string(&snapshot)?, "unsaved edits");
+        assert_eq!(fs::read_to_string(&original)?, "disk contents");
+        Ok(())
     }
 
     #[test]

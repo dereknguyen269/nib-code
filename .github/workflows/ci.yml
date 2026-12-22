@@ -88,6 +88,34 @@ jobs:
           mv "dist/Nib-$APP_VERSION.dmg" "$package.dmg"
           ditto -c -k --sequesterRsrc --keepParent dist/Nib.app "$package.zip"
 
+      - name: Verify packaged downloads
+        env:
+          APP_VERSION: ${{ steps.package.outputs.version }}
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="dist/Nib-$APP_VERSION-macos-$PACKAGE_ARCH"
+          verify_dir="$(mktemp -d)"
+          mount_dir="$verify_dir/mount"
+          mkdir -p "$mount_dir"
+          trap 'hdiutil detach "$mount_dir" >/dev/null 2>&1 || true; rm -rf "$verify_dir"' EXIT
+          verify_bundle() {
+            local app="$1"
+            codesign --verify --deep --strict "$app"
+            lipo "$app/Contents/MacOS/nib" -verify_arch "$PACKAGE_ARCH"
+            test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$APP_VERSION"
+            test -s "$app/Contents/Resources/Inter-OFL.txt"
+            test -s "$app/Contents/Resources/JetBrainsMono-OFL.txt"
+            test -s "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+          }
+          hdiutil verify "$package.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "$package.dmg"
+          verify_bundle "$mount_dir/Nib.app"
+          hdiutil detach "$mount_dir"
+          ditto -x -k "$package.zip" "$verify_dir/extracted"
+          verify_bundle "$verify_dir/extracted/Nib.app"
+
       - name: Upload release packages
         uses: actions/upload-artifact@v7
         with:
