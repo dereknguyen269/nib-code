@@ -44,6 +44,15 @@ NIB_PERF=1 cargo run --release -p nib -- "$nib_check_dir/large.txt"
 Type in the focused window and compare the `input_to_present` timings with the
 10 ms p95 target. Record the machine, build, and timings with the results.
 
+For long-line regression checks, write a temporary line using
+`python3 -c 'print("abc\tđi界🙂" * 50000)' > "$nib_check_dir/long.txt"`.
+Open it, scroll horizontally in both directions, jump with Home/End and
+Go to Line/Column, select and edit at distant positions, and switch split
+panes. Verify the caret stays visible, characters round-trip on save, and
+Find remains responsive while scanning frequent matches. While an idle
+recovery snapshot is written, switch tabs and immediately save or discard:
+no obsolete snapshot should reappear. Measure CPU while Nib is unfocused.
+
 ## Terminal
 
 Automated checks cover PTY startup, working directory, resize, input, exit,

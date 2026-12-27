@@ -580,7 +580,7 @@ impl Editor {
         let bracketed = self
             .terminal
             .session()
-            .is_some_and(|session| session.snapshot().bracketed_paste);
+            .is_some_and(|session| session.input_modes().bracketed_paste);
         self.write_terminal(terminal::paste_bytes(text, bracketed));
     }
 
@@ -662,7 +662,7 @@ impl Editor {
         let application = self
             .terminal
             .session()
-            .is_some_and(|session| session.snapshot().application_cursor);
+            .is_some_and(|session| session.input_modes().application_cursor);
         if let Some(bytes) = terminal::key_bytes(
             &ev.logical_key,
             ev.text.as_deref(),
@@ -693,17 +693,27 @@ impl Editor {
             }
         }
         if self.terminal.dirty || changed {
-            self.terminal.snapshot = self.terminal.session().map(Terminal::snapshot);
-            self.terminal.buffers.clear();
-            if let (Some(snapshot), Some(fs)) =
-                (&self.terminal.snapshot, self.renderer.font_system.as_mut())
-            {
+            let next = self.terminal.session().map(Terminal::render_snapshot);
+            let old = self.terminal.snapshot.take();
+            let old_buffers = std::mem::take(&mut self.terminal.buffers);
+            if let (Some(snapshot), Some(fs)) = (&next, self.renderer.font_system.as_mut()) {
+                let mut old_buffers = old_buffers.into_iter();
                 self.terminal.buffers = snapshot
                     .cells
                     .iter()
-                    .map(|row| shape_row(fs, row, s))
+                    .enumerate()
+                    .map(|(index, row)| {
+                        let previous = old_buffers.next();
+                        if !changed && old.as_ref().and_then(|s| s.cells.get(index)) == Some(row) {
+                            if let Some(buffer) = previous {
+                                return buffer;
+                            }
+                        }
+                        shape_row(fs, row, s)
+                    })
                     .collect();
             }
+            self.terminal.snapshot = next;
             self.terminal.layout = (rows, cols, s);
             self.terminal.dirty = false;
         }
@@ -974,7 +984,7 @@ fn shape_row(fs: &mut FontSystem, row: &[vt100::Cell], scale: f32) -> CbBuffer {
     // exactly on it.
     let cell = CELL_WIDTH * scale;
     buffer.set_monospace_width(fs, Some(cell * font_size / font_size.round()));
-    let attrs = Attrs::new().family(Family::Name("JetBrains Mono"));
+    let attrs = Attrs::new().family(Family::Monospace);
     buffer.set_rich_text(
         fs,
         row.iter()

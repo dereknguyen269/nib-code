@@ -203,6 +203,8 @@ impl Editor {
             self.window.request_redraw();
             return;
         };
+        let pool = self.trust.pool.clone();
+        let pool_generation = pool.generation();
         let mut open = Vec::new();
         let mut versions = HashMap::new();
         for index in 0..self.tabs.len() {
@@ -249,6 +251,7 @@ impl Editor {
                 definition::semantic::ToolScope {
                     workspace: root.as_deref(),
                     approved_root: &trusted_root,
+                    pool: Some((&pool, pool_generation)),
                 },
                 &open,
                 &action,

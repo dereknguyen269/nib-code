@@ -79,8 +79,6 @@ pub(crate) struct Terminal {
 pub(crate) struct Snapshot {
     pub cells: Vec<Vec<vt100::Cell>>,
     pub cursor: Option<(u16, u16)>,
-    pub application_cursor: bool,
-    pub bracketed_paste: bool,
     pub scrolled: bool,
     pub status: Option<String>,
     pub contents: String,
@@ -92,6 +90,7 @@ pub(crate) struct Snapshot {
 pub(crate) struct InputModes {
     pub alternate_screen: bool,
     pub application_cursor: bool,
+    pub bracketed_paste: bool,
     pub alternate_scroll: bool,
     pub mouse_mode: vt100::MouseProtocolMode,
     pub mouse_encoding: vt100::MouseProtocolEncoding,
@@ -213,6 +212,14 @@ impl Terminal {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_with_text(true)
+    }
+
+    pub fn render_snapshot(&self) -> Snapshot {
+        self.snapshot_with_text(false)
+    }
+
+    fn snapshot_with_text(&self, include_text: bool) -> Snapshot {
         self.pending.store(false, Ordering::Release);
         let state = self.state.lock().unwrap();
         let screen = state.parser.screen();
@@ -227,11 +234,13 @@ impl Terminal {
                 .collect(),
             cursor: (!screen.hide_cursor() && screen.scrollback() == 0 && state.status.is_none())
                 .then(|| screen.cursor_position()),
-            application_cursor: screen.application_cursor(),
-            bracketed_paste: screen.bracketed_paste(),
             scrolled: screen.scrollback() > 0,
             status: state.status.clone(),
-            contents: screen.contents(),
+            contents: if include_text {
+                screen.contents()
+            } else {
+                String::new()
+            },
         }
     }
 
@@ -288,6 +297,7 @@ impl Terminal {
         InputModes {
             alternate_screen: screen.alternate_screen(),
             application_cursor: screen.application_cursor(),
+            bracketed_paste: screen.bracketed_paste(),
             alternate_scroll: state.parser.callbacks().alternate_scroll,
             mouse_mode: screen.mouse_protocol_mode(),
             mouse_encoding: screen.mouse_protocol_encoding(),
@@ -710,6 +720,7 @@ mod tests {
         InputModes {
             alternate_screen,
             application_cursor: false,
+            bracketed_paste: false,
             alternate_scroll,
             mouse_mode,
             mouse_encoding,

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-ropey = "1.6"
+ropey = { version = "1.6", default-features = false, features = ["cr_lines", "simd"] }
 memchr = "2"
 unicode-segmentation = "1"
 regex = "1"

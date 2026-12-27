@@ -245,45 +245,65 @@ impl Renderer {
     }
 
     pub(crate) fn embedded_fonts() -> FontSystem {
-        use glyphon::cosmic_text::fontdb::Source;
-        let regular: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-        let bold: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
-        let mut font_system = FontSystem::new_with_fonts([
-            Source::Binary(Arc::new(
-                include_bytes!("../assets/fonts/Inter-Regular.otf").to_vec(),
-            )),
-            Source::Binary(Arc::new(
-                include_bytes!("../assets/fonts/Inter-Bold.otf").to_vec(),
-            )),
-            Source::Binary(Arc::new(regular.to_vec())),
-            Source::Binary(Arc::new(bold.to_vec())),
-        ]);
-        font_system.db_mut().set_monospace_family("JetBrains Mono");
-        font_system.db_mut().set_sans_serif_family("Inter");
-        font_system
+        use glyphon::cosmic_text::fontdb::{self, Source, Weight};
+        // Database metadata and immutable embedded bytes are reusable across
+        // windows. Each window still owns its own mutable shaping/atlas state.
+        static DATABASE: std::sync::OnceLock<fontdb::Database> = std::sync::OnceLock::new();
+        let db =
+            DATABASE.get_or_init(|| {
+                let mut db = fontdb::Database::new();
+                db.load_system_fonts();
+                let fonts: [(&'static [u8], bool); 4] = [
+                    (include_bytes!("../assets/fonts/Inter-Regular.otf"), false),
+                    (include_bytes!("../assets/fonts/Inter-Bold.otf"), false),
+                    (
+                        include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+                        false,
+                    ),
+                    (
+                        include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
+                        true,
+                    ),
+                ];
+                for (data, bold) in fonts {
+                    let ids = db.load_font_source(Source::Binary(Arc::new(data)));
+                    if bold {
+                        // The bundled static face identifies itself as Bold, but
+                        // its OS/2 weight is 558. Match the declared weight in the
+                        // font database so ANSI bold does not fall back to Inter.
+                        for id in ids {
+                            if let Some(mut face) = db.face(id).cloned().filter(|f| {
+                                f.monospaced && f.post_script_name == "JetBrainsMono-Bold"
+                            }) {
+                                db.remove_face(id);
+                                face.weight = Weight::BOLD;
+                                db.push_face_info(face);
+                            }
+                        }
+                    }
+                }
+                for path in [
+                    "/System/Library/Fonts/Menlo.ttc",
+                    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                ] {
+                    if std::path::Path::new(path).exists() {
+                        let _ = db.load_font_file(path);
+                    }
+                }
+                db.set_monospace_family("JetBrains Mono");
+                db.set_sans_serif_family("Inter");
+                db
+            });
+        FontSystem::new_with_locale_and_db(
+            sys_locale::get_locale().unwrap_or_else(|| "en-US".into()),
+            db.clone(),
+        )
     }
 
-    /// Load embedded fonts + a few macOS system fallbacks, build text atlas.
+    /// Build mutable text resources per window from the shared font database.
     /// Called after the first (chrome-only) frame has been presented.
     pub fn init_text(&mut self) {
-        let mut font_system = Self::embedded_fonts();
-        // Fallbacks for glyphs JetBrains Mono lacks (wide Unicode, symbols).
-        // Selected files only — this is still far cheaper and more predictable
-        // than a full system-font scan on the startup path.
-        for p in [
-            "/System/Library/Fonts/Menlo.ttc",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        ] {
-            if std::path::Path::new(p).exists() {
-                let t = std::time::Instant::now();
-                let _ = font_system.db_mut().load_font_file(p);
-                eprintln!(
-                    "[{:9.3} ms] font fallback loaded {p} ({:.3} ms)",
-                    crate::elapsed_ms(),
-                    t.elapsed().as_secs_f64() * 1000.0
-                );
-            }
-        }
+        let font_system = Self::embedded_fonts();
         let cache = Cache::new(&self.device);
         let viewport = Viewport::new(&self.device, &cache);
         let mut atlas = TextAtlas::new(&self.device, &self.queue, &cache, FORMAT);

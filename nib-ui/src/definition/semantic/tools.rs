@@ -46,6 +46,14 @@ pub fn request(
     open: &HashMap<PathBuf, Option<String>>,
     action: &Action,
 ) -> Result<Reply, String> {
+    let scope = if matches!(action, Action::Diagnose) {
+        ToolScope {
+            pool: None,
+            ..scope
+        }
+    } else {
+        scope
+    };
     let session = session(path, text, language, scope, open, true).ok_or_else(|| {
         "Language server unavailable. Install gopls, Ruby LSP, rust-analyzer, or TypeScript's language tools for this file.".to_owned()
     })?;
@@ -54,6 +62,9 @@ pub fn request(
     } else {
         lsp(&session, path, position, action, text)
     };
+    if reply.is_some() {
+        session.recycle();
+    }
     reply.ok_or_else(|| "The language server did not return a supported result.".into())
 }
 
@@ -87,9 +98,10 @@ fn lsp(
     if matches!(action, Action::Diagnose) {
         params.as_object_mut()?.remove("position");
     }
+    let request_id = server.request_id();
     server
         .send(&json!({
-            "jsonrpc": "2.0", "id": 2, "method": format!("textDocument/{method}"), "params": params
+            "jsonrpc": "2.0", "id": request_id, "method": format!("textDocument/{method}"), "params": params
         }))
         .ok()?;
     if matches!(action, Action::Diagnose) {
@@ -97,7 +109,7 @@ fn lsp(
             return Some(Reply::Items(diagnostics(&items, path)));
         }
         while let Some(event) = server.event() {
-            if event["id"] == 2 && event["result"]["items"].is_array() {
+            if event["id"] == request_id && event["result"]["items"].is_array() {
                 return Some(Reply::Items(diagnostics(
                     event["result"]["items"].as_array()?,
                     path,
@@ -114,7 +126,7 @@ fn lsp(
         }
         return None;
     }
-    let response = server.response("id", 2)?;
+    let response = server.response("id", request_id)?;
     let result = response.get("result")?;
     match action {
         Action::Complete => {
@@ -226,10 +238,8 @@ fn typescript(
         }
         Action::Diagnose => {
             let mut items = Vec::new();
-            for (id, command) in [
-                (2, "syntacticDiagnosticsSync"),
-                (3, "semanticDiagnosticsSync"),
-            ] {
+            for command in ["syntacticDiagnosticsSync", "semanticDiagnosticsSync"] {
+                let id = server.request_id();
                 server.send(&json!({"type": "request", "seq": id, "command": command, "arguments": {"file": path, "includeLinePosition": true}})).ok()?;
                 let response = server.response("request_seq", id)?;
                 items.extend(response["body"].as_array()?.iter().filter_map(|item| {
@@ -249,10 +259,11 @@ fn typescript(
             return Some(Reply::Items(items));
         }
     };
+    let request_id = server.request_id();
     server
-        .send(&json!({"type":"request", "seq":2, "command":method, "arguments":args}))
+        .send(&json!({"type":"request", "seq":request_id, "command":method, "arguments":args}))
         .ok()?;
-    let response = server.response("request_seq", 2)?;
+    let response = server.response("request_seq", request_id)?;
     let body = response.get("body")?;
     match action {
         Action::Complete => Some(Reply::Items(
@@ -436,6 +447,7 @@ mod tests {
 greet()
 ";
         fs::write(&path, "").unwrap();
+        let pool = SessionPool::default();
         let call = |text, position, action| {
             request(
                 &path,
@@ -445,6 +457,7 @@ greet()
                 ToolScope {
                     workspace: Some(root),
                     approved_root: &root.canonicalize().unwrap(),
+                    pool: Some((&pool, pool.generation())),
                 },
                 &HashMap::new(),
                 &action,
@@ -454,8 +467,32 @@ greet()
         assert!(
             matches!(call(source, (1, 2), Action::Hover), Reply::Hover(text) if text.contains("greet"))
         );
+        let pid = pool
+            .0
+            .lock()
+            .unwrap()
+            .cached
+            .as_ref()
+            .unwrap()
+            .1
+            .server
+            .child
+            .id();
         assert!(
             matches!(call(source, (1, 2), Action::References), Reply::Items(items) if items.len() == 2)
+        );
+        assert_eq!(
+            pool.0
+                .lock()
+                .unwrap()
+                .cached
+                .as_ref()
+                .unwrap()
+                .1
+                .server
+                .child
+                .id(),
+            pid
         );
         assert!(
             matches!(call(source, (1, 2), Action::Rename("welcome".into())), Reply::Edits(edits) if edits.len() == 2 && edits.iter().all(|edit| edit.text == "welcome"))
@@ -496,6 +533,7 @@ gre
             ToolScope {
                 workspace: Some(root),
                 approved_root: &root.canonicalize().unwrap(),
+                pool: None,
             },
             &HashMap::new(),
             &Action::Format {
@@ -521,6 +559,7 @@ gre
         let path = root.join("main.go");
         let source = "package main\n\nfunc greet() int {return 1}\nfunc main(){_ = greet()}\n";
         fs::write(&path, "package main\n").unwrap();
+        let pool = SessionPool::default();
         let call = |text, position, action| {
             request(
                 &path,
@@ -530,6 +569,7 @@ gre
                 ToolScope {
                     workspace: Some(root),
                     approved_root: &root.canonicalize().unwrap(),
+                    pool: Some((&pool, pool.generation())),
                 },
                 &HashMap::new(),
                 &action,
@@ -539,8 +579,32 @@ gre
         assert!(
             matches!(call(source, (3, 18), Action::Hover), Reply::Hover(text) if text.contains("greet"))
         );
+        let pid = pool
+            .0
+            .lock()
+            .unwrap()
+            .cached
+            .as_ref()
+            .unwrap()
+            .1
+            .server
+            .child
+            .id();
         assert!(
             matches!(call(source, (3, 18), Action::References), Reply::Items(items) if items.len() == 2)
+        );
+        assert_eq!(
+            pool.0
+                .lock()
+                .unwrap()
+                .cached
+                .as_ref()
+                .unwrap()
+                .1
+                .server
+                .child
+                .id(),
+            pid
         );
         assert!(
             matches!(call(source, (3, 18), Action::Rename("welcome".into())), Reply::Edits(edits) if edits.len() == 2 && edits.iter().all(|edit| edit.text == "welcome"))

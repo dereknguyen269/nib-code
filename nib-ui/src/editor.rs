@@ -19,13 +19,13 @@ mod trust;
 mod viewport;
 
 use document::{open_document, Document, Tabs};
-use viewport::{line_at_y, LineCache};
+use viewport::{line_at_y, LineCache, LongLineWindow};
 mod render;
 
 use crate::definition::{self, Lookup};
 use crate::find::{parse_goto, Field, FindAction, FindState};
 use crate::gpu::{Rect, Renderer};
-use crate::quick_open::{Mode as SearchMode, QuickOpen};
+use crate::quick_open::{FileIndex, Mode as SearchMode, QuickOpen};
 use crate::safety;
 use crate::session::{Position, Session};
 use crate::settings::{Settings, Theme, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
@@ -221,6 +221,7 @@ struct Editor {
     tree_rename: Option<file_tree::TreeRename>,
     tree_rename_buffer: Option<(String, f32, f32, CbBuffer)>,
     quick_open: Option<QuickOpen>,
+    file_index: FileIndex,
     chrome_cache: LabelCache,
     tree_cache: HashMap<usize, CbBuffer>,
     last_tree_check: Instant,
@@ -290,25 +291,21 @@ impl Editor {
         event_proxy: EventLoopProxy<Wake>,
     ) -> Self {
         mark("nib:window_created");
+        // Read the initial document concurrently with GPU/font setup, but
+        // present the blank chrome before waiting for disk.
+        let initial_load = initial_path.clone().map(|p| {
+            std::thread::spawn(move || {
+                let result = open_document(&p);
+                (p, result)
+            })
+        });
         let renderer = pollster::block_on(Renderer::new_gpu(window.clone()));
         mark("nib:gpu_ready");
-        let (buffer, path, read_only, status_error) = match &initial_path {
-            Some(p) => match open_document(p) {
-                Ok((b, read_only, status)) => (
-                    b,
-                    Some(std::path::absolute(p).unwrap_or_else(|_| p.clone())),
-                    read_only,
-                    status.map(str::to_string),
-                ),
-                Err(e) => (Buffer::new(), None, false, Some(format!("{e}"))),
-            },
-            None => (Buffer::new(), None, false, None),
-        };
         let settings = Settings::load();
         let palette = Palette::new(settings.theme);
         window.set_theme(Some(window_theme(settings.theme)));
         let mut ed = Self {
-            tabs: Tabs::new(Document::new(buffer, path, read_only, status_error)),
+            tabs: Tabs::new(Document::blank()),
             first_tab: 0,
             visible_tabs: Vec::new(),
             clipboard: None,
@@ -328,6 +325,7 @@ impl Editor {
             tree_rename: None,
             tree_rename_buffer: None,
             quick_open: None,
+            file_index: FileIndex::default(),
             chrome_cache: HashMap::new(),
             tree_cache: HashMap::new(),
             last_tree_check: Instant::now(),
@@ -413,8 +411,22 @@ impl Editor {
         // Stage 2: fonts + text atlas.
         ed.sidebar = SidebarSettings::load();
         ed.renderer.init_text();
-        ed.text_ready_ms = Some(elapsed_ms());
-        mark("nib:text_ready");
+        mark("nib:fonts_ready");
+        if let Some(load) = initial_load {
+            match load.join() {
+                Ok((p, Ok((buffer, read_only, status)))) => {
+                    let path = std::path::absolute(&p).unwrap_or(p);
+                    ed.tabs = Tabs::new(Document::new(
+                        buffer,
+                        Some(path),
+                        read_only,
+                        status.map(str::to_string),
+                    ));
+                }
+                Ok((_, Err(e))) => ed.tabs.active.status_error = Some(e.to_string()),
+                Err(_) => ed.tabs.active.status_error = Some("Initial file loader stopped".into()),
+            }
+        }
         for folder in folders {
             ed.add_folder(folder);
         }
@@ -726,14 +738,33 @@ impl Editor {
     }
 
     fn ensure_shaped(&mut self, line: usize) {
-        if self.cache.get(line).is_some() || self.renderer.font_system.is_none() {
+        if self.renderer.font_system.is_none() {
             return;
         }
         let Some((st, en)) = self.tabs.active.buffer.line_content_range(line) else {
             return;
         };
-        let text = self.tabs.active.buffer.slice(st, en);
         let font_size = self.settings.font_size * self.scale();
+        let window = LongLineWindow::for_line(
+            &self.tabs.active.buffer,
+            st,
+            en,
+            self.tabs.active.scroll_x_px,
+            font_size,
+        );
+        if self.cache.matches_window(line, window) {
+            self.cache.align_window(
+                line,
+                window,
+                &self.tabs.active.buffer,
+                st,
+                en,
+                self.tabs.active.scroll_x_px,
+            );
+            return;
+        }
+        let (start, end) = window.map_or((st, en), |w| (w.start, w.end));
+        let text = self.tabs.active.buffer.slice(start, end);
         let line_height = self.line_h_px();
         let fs = self.renderer.font_system.as_mut().unwrap();
         let buffer = Self::shape_source_line(
@@ -741,11 +772,20 @@ impl Editor {
             &text,
             font_size,
             line_height,
-            self.syntax,
+            self.syntax.filter(|_| window.is_none()),
             self.settings.theme,
             self.tabs.active.indent.tab_width as u16,
         );
-        self.cache.insert(line, buffer);
+        let window = window.map(|w| {
+            w.align(
+                &self.tabs.active.buffer,
+                &buffer,
+                st,
+                en,
+                self.tabs.active.scroll_x_px,
+            )
+        });
+        self.cache.insert_window(line, buffer, window);
     }
 
     fn update_syntax(&mut self) {
@@ -772,21 +812,28 @@ impl Editor {
         let Some((ls, _)) = self.tabs.active.buffer.line_content_range(line) else {
             return 0.0;
         };
-        let rel = byte_offset.saturating_sub(ls);
+        let window = self.cache.window(line);
+        if let Some(w) = window {
+            if byte_offset < w.start || byte_offset > w.end {
+                return w.x_for_byte(&self.tabs.active.buffer, ls, byte_offset);
+            }
+        }
+        let origin = window.map_or(0.0, |w| w.x);
+        let rel = byte_offset.saturating_sub(window.map_or(ls, |w| w.start));
         let mut last_end = 0.0f32;
         for run in entry.layout_runs() {
             for g in run.glyphs {
                 if rel <= g.start {
-                    return g.x;
+                    return origin + g.x;
                 }
                 if rel < g.end {
                     let frac = (rel - g.start) as f32 / ((g.end - g.start) as f32).max(1.0);
-                    return g.x + frac * g.w;
+                    return origin + g.x + frac * g.w;
                 }
                 last_end = g.x + g.w;
             }
         }
-        last_end
+        origin + last_end
     }
 
     fn offset_for_x(&self, line: usize, x_rel: f32) -> usize {
@@ -796,6 +843,19 @@ impl Editor {
         let Some(entry) = self.cache.get(line) else {
             return ls;
         };
+        let window = self.cache.window(line);
+        let origin = window.map_or(0.0, |w| w.x);
+        let x_rel = x_rel - origin;
+        let start = window.map_or(ls, |w| w.start);
+        let end = window.map_or(le, |w| w.end);
+        if let Some(w) = window {
+            if x_rel > Self::buffer_width(entry) && w.end == le {
+                return le;
+            }
+            if x_rel < 0.0 || x_rel > Self::buffer_width(entry) {
+                return w.byte_for_x(&self.tabs.active.buffer, ls, le, x_rel + origin);
+            }
+        }
         for run in entry.layout_runs() {
             for g in run.glyphs {
                 if x_rel < g.x + g.w {
@@ -805,11 +865,11 @@ impl Editor {
                         0.0
                     };
                     let rel = g.start + (frac * (g.end - g.start) as f32) as usize;
-                    return (ls + rel).min(le);
+                    return (start + rel).min(end);
                 }
             }
         }
-        le
+        end
     }
 
     fn buffer_width(b: &CbBuffer) -> f32 {
@@ -847,6 +907,16 @@ impl Editor {
         self.ensure_shaped(line);
         let x = self.x_for_offset(line, head);
         let vw = self.text_w_px();
+        if let Some(window) = self.cache.window(line) {
+            if x < self.tabs.active.scroll_x_px || x - self.tabs.active.scroll_x_px > vw {
+                let start = self.tabs.active.buffer.line_start(line).unwrap_or(0);
+                self.tabs.active.scroll_x_px =
+                    window.x_for_byte(&self.tabs.active.buffer, start, head);
+                self.ensure_shaped(line);
+            }
+            self.clamp_scroll();
+            return;
+        }
         if x < self.tabs.active.scroll_x_px {
             self.tabs.active.scroll_x_px = x;
         } else if x - self.tabs.active.scroll_x_px > vw {
@@ -1036,7 +1106,8 @@ impl Editor {
                         .iter()
                         .filter(|(path, _)| path.is_file())
                         .map(|(path, _)| path.clone());
-                    let mut picker = QuickOpen::new(roots, recent, ready);
+                    let mut picker =
+                        QuickOpen::new_with_index(roots, recent, ready, self.file_index.clone());
                     picker.set_commands(ToolbarMenu::commands());
                     picker
                 }
@@ -1464,7 +1535,7 @@ impl Editor {
     fn park_document(&mut self) {
         self.cancel_definition();
         self.remember_position();
-        self.save_recovery();
+        self.tabs.active.start_recovery();
     }
 
     fn reset_document_ui(&mut self) {
@@ -2039,6 +2110,8 @@ impl Editor {
             .and_then(|tree| tree.root_for(&path))
             .map(Path::to_path_buf);
         let trusted_root = self.authorize_language_tool(&path, root.as_deref(), language);
+        let pool = self.trust.pool.clone();
+        let pool_generation = pool.generation();
         let open: Vec<_> = (0..self.tabs.len())
             .filter(|&index| index != self.tabs.index)
             .filter_map(|index| {
@@ -2074,7 +2147,13 @@ impl Editor {
                 &name,
                 root.as_deref(),
                 open,
-                trusted_root.as_deref(),
+                trusted_root
+                    .as_deref()
+                    .map(|approved_root| definition::semantic::ToolScope {
+                        workspace: root.as_deref(),
+                        approved_root,
+                        pool: Some((&pool, pool_generation)),
+                    }),
             );
             if sender.send(result).is_ok() {
                 let _ = proxy.send_event(Wake::DefinitionReady(id));
@@ -2310,6 +2389,8 @@ impl Editor {
                 self.window.request_redraw();
             }
             WindowEvent::Focused(true) => {
+                self.blink_on = true;
+                self.last_blink = Instant::now();
                 self.refresh_branch();
                 self.refresh_tree_if_changed();
                 self.check_external_change();
@@ -2321,6 +2402,7 @@ impl Editor {
                 self.window.request_redraw();
             }
             WindowEvent::Focused(false) => {
+                self.blink_on = false;
                 self.force_commit_tree_rename();
                 self.terminal.drag = None;
                 self.terminal.finish_selection();
@@ -2634,8 +2716,13 @@ impl Editor {
                     let max_width = (self.first_line()
                         ..(self.first_line() + self.visible_count())
                             .min(self.tabs.active.buffer.len_lines()))
-                        .filter_map(|line| self.cache.get(line))
-                        .map(Self::buffer_width)
+                        .filter_map(|line| {
+                            self.cache.get(line).map(|b| {
+                                self.cache
+                                    .window(line)
+                                    .map_or_else(|| Self::buffer_width(b), |w| w.width)
+                            })
+                        })
                         .fold(0.0, f32::max);
                     let max_x = (max_width - self.text_w_px()).max(self.tabs.active.scroll_x_px);
                     self.tabs.active.scroll_x_px =
@@ -3530,40 +3617,52 @@ impl ApplicationHandler<Wake> for App {
             return;
         }
         let now = Instant::now();
-        let mut next_blink = now + BLINK;
+        let mut next_wake = now + Duration::from_secs(1);
         for editor in &mut self.editors {
             #[cfg(target_os = "macos")]
             if let Some(deadline) = editor.poll_markdown_preview(now) {
-                next_blink = next_blink.min(deadline);
+                next_wake = next_wake.min(deadline);
             }
             editor.refresh_git_if_idle(now);
-            editor.poll_tree_if_idle(now);
+            editor.trust.pool.prune();
+            if editor.window.has_focus() {
+                editor.poll_tree_if_idle(now);
+                if editor.last_blink.elapsed() >= BLINK {
+                    editor.blink_on = !editor.blink_on;
+                    editor.last_blink = now;
+                    editor.window.request_redraw();
+                }
+                next_wake = next_wake.min(editor.last_blink + BLINK);
+            }
+            // Poll completion and launch at most one idle write per window in
+            // this pass, without blocking input on fsync.
+            for index in 0..editor.tabs.len() {
+                match editor.tabs.get_mut(index).poll_recovery() {
+                    Ok(true) if index == editor.tabs.index => {
+                        editor.remember_position();
+                        if let Err(err) = self.session.borrow().write() {
+                            eprintln!("could not save session: {err}");
+                        }
+                    }
+                    Err(err) => eprintln!("could not save recovery: {err}"),
+                    _ => {}
+                }
+            }
             let recovery_due = |doc: &Document| {
                 doc.needs_recovery()
                     && doc.last_edit.elapsed() >= Duration::from_secs(1)
                     && doc.last_recovery.elapsed() >= Duration::from_secs(1)
             };
-            if recovery_due(&editor.tabs.active) && editor.save_recovery() {
-                editor.remember_position();
-                if let Err(err) = self.session.borrow().write() {
-                    eprintln!("could not save session: {err}");
-                }
-            }
-            if let Some(index) = (0..editor.tabs.len())
-                .find(|&index| index != editor.tabs.index && recovery_due(editor.tabs.get(index)))
+            if let Some(index) = std::iter::once(editor.tabs.index)
+                .chain((0..editor.tabs.len()).filter(|&i| i != editor.tabs.index))
+                .find(|&i| recovery_due(editor.tabs.get(i)))
             {
-                if let Err(err) = editor.tabs.get_mut(index).save_recovery() {
-                    eprintln!("could not save recovery snapshot: {err}");
+                if editor.tabs.get_mut(index).start_recovery() && index == editor.tabs.index {
+                    editor.remember_position();
                 }
             }
-            if editor.last_blink.elapsed() >= BLINK {
-                editor.blink_on = !editor.blink_on;
-                editor.last_blink = now;
-                editor.window.request_redraw();
-            }
-            next_blink = next_blink.min(editor.last_blink + BLINK);
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(next_blink));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
 }
 

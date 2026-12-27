@@ -119,23 +119,28 @@ impl Editor {
             return;
         };
         for line in visible {
-            if split.cache.get(line).is_none() {
-                let (start, end) = doc.buffer.line_content_range(line).unwrap();
-                let text = doc
-                    .buffer
-                    .slice(start, doc.buffer.snap_down_char(end.min(start + 32 * 1024)));
-                split.cache.insert(
-                    line,
-                    Self::shape_source_line(
-                        fonts,
-                        &text,
-                        font_size,
-                        line_h,
-                        syntax,
-                        self.settings.theme,
-                        doc.indent.tab_width as u16,
-                    ),
+            let (start, end) = doc.buffer.line_content_range(line).unwrap();
+            let window =
+                LongLineWindow::for_line(&doc.buffer, start, end, doc.scroll_x_px, font_size);
+            if split.cache.matches_window(line, window) {
+                split
+                    .cache
+                    .align_window(line, window, &doc.buffer, start, end, doc.scroll_x_px);
+            } else {
+                let (from, to) = window.map_or((start, end), |w| (w.start, w.end));
+                let text = doc.buffer.slice(from, to);
+                let shaped = Self::shape_source_line(
+                    fonts,
+                    &text,
+                    font_size,
+                    line_h,
+                    syntax.filter(|_| window.is_none()),
+                    self.settings.theme,
+                    doc.indent.tab_width as u16,
                 );
+                let window =
+                    window.map(|w| w.align(&doc.buffer, &shaped, start, end, doc.scroll_x_px));
+                split.cache.insert_window(line, shaped, window);
             }
         }
     }
@@ -186,7 +191,7 @@ impl Split {
         visible.filter_map(move |line| {
             Some(TextArea {
                 buffer: self.cache.get(line)?,
-                left,
+                left: left + self.cache.window(line).map_or(0.0, |w| w.x),
                 top: viewport::line_screen_y(bounds.top as f32, scroll, line, line_height),
                 scale: 1.0,
                 bounds,

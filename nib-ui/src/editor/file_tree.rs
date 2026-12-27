@@ -795,13 +795,21 @@ impl Editor {
         if self.tree_rename.is_some() {
             return;
         }
-        let stale = self
-            .workspace
-            .as_ref()
-            .is_some_and(Workspace::expanded_stale);
-        if stale {
-            self.refresh_tree(None);
-            self.window.request_redraw();
+        let visible = self.tree_visible_rows();
+        if let Some(tree) = &mut self.workspace {
+            match tree.refresh_changed(visible) {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.tree_cache.clear();
+                    self.window.request_redraw();
+                }
+                Err(err) => {
+                    self.tabs.active.status_error =
+                        Some(format!("Could not refresh file tree: {err}"));
+                    self.tree_cache.clear();
+                    self.window.request_redraw();
+                }
+            }
         }
     }
 
@@ -1053,6 +1061,9 @@ impl Editor {
 
 impl Document {
     fn rebind_tree_path(&mut self, path: Option<PathBuf>) -> io::Result<()> {
+        if let Err(err) = self.finish_recovery() {
+            eprintln!("could not save recovery before moving file: {err}");
+        }
         let previous_recovery = self.named_recovery.take();
         if path.is_none() {
             self.file_stamp = None;

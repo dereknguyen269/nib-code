@@ -24,6 +24,29 @@ pub(super) fn open_document(path: &Path) -> std::io::Result<(Buffer, bool, Optio
     }
 }
 
+fn configure_undo_budget(buffer: &mut Buffer) {
+    if let Some(mib) = std::env::var("NIB_UNDO_BUDGET_MB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=4096).contains(value))
+    {
+        buffer.set_undo_budget(mib.saturating_mul(1024 * 1024));
+    }
+}
+
+struct RecoveryJob {
+    revision: usize,
+    handle: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+impl Drop for RecoveryJob {
+    fn drop(&mut self) {
+        // Keep the named snapshot claimed until the worker has stopped.
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub(super) struct Document {
     pub(super) id: u64,
     pub(super) generation: u64,
@@ -40,18 +63,20 @@ pub(super) struct Document {
     pub(super) scroll_px: f32,
     pub(super) scroll_x_px: f32,
     pub(super) draft_recovery: Option<PathBuf>,
+    recovery_job: Option<RecoveryJob>,
     pub(super) named_recovery: Option<safety::NamedRecovery>,
 }
 
 impl Document {
     pub(super) fn new(
-        buffer: Buffer,
+        mut buffer: Buffer,
         path: Option<PathBuf>,
         read_only: bool,
         status_error: Option<String>,
     ) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let now = Instant::now();
+        configure_undo_budget(&mut buffer);
         Self {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             generation: 0,
@@ -73,6 +98,7 @@ impl Document {
             scroll_px: 0.0,
             scroll_x_px: 0.0,
             draft_recovery: None,
+            recovery_job: None,
             named_recovery: None,
         }
     }
@@ -114,6 +140,9 @@ impl Document {
     }
 
     pub(super) fn clear_recovery(&mut self) {
+        // Explicit save/discard/close must not race a worker that could recreate
+        // a snapshot after it was removed.
+        let _ = self.finish_recovery();
         self.recovery_revision = None;
         if let Some(path) = self.recovery_path() {
             let _ = fs::remove_file(path);
@@ -121,11 +150,7 @@ impl Document {
         self.named_recovery = None;
     }
 
-    pub(super) fn save_recovery(&mut self) -> std::io::Result<bool> {
-        if !self.needs_recovery() {
-            return Ok(false);
-        }
-        self.last_recovery = Instant::now();
+    fn recovery_target(&mut self) -> PathBuf {
         if self.recovery_path().is_none() {
             self.named_recovery = self
                 .path
@@ -134,11 +159,66 @@ impl Document {
                 .filter(|path| !path.exists())
                 .and_then(safety::NamedRecovery::claim);
         }
-        let target = self.recovery_path().unwrap_or_else(|| {
+        self.recovery_path().unwrap_or_else(|| {
             let path = new_draft_path();
             self.draft_recovery = Some(path.clone());
             path
+        })
+    }
+
+    /// Idle writes use a cheap copy-on-write rope snapshot. One worker per
+    /// document; explicit save/close drains it before removing recovery files.
+    pub(super) fn start_recovery(&mut self) -> bool {
+        if self.recovery_job.is_some() || !self.needs_recovery() {
+            return false;
+        }
+        self.last_recovery = Instant::now();
+        let target = self.recovery_target();
+        let rope = self.buffer.rope().clone();
+        let revision = self.buffer.revision();
+        let handle = std::thread::spawn(move || {
+            safety::atomic_write_private(&target, |file| rope.write_to(file))
         });
+        self.recovery_job = Some(RecoveryJob {
+            revision,
+            handle: Some(handle),
+        });
+        true
+    }
+
+    pub(super) fn poll_recovery(&mut self) -> std::io::Result<bool> {
+        if self
+            .recovery_job
+            .as_ref()
+            .and_then(|j| j.handle.as_ref())
+            .is_some_and(|j| j.is_finished())
+        {
+            self.finish_recovery()
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(super) fn finish_recovery(&mut self) -> std::io::Result<bool> {
+        let Some(mut job) = self.recovery_job.take() else {
+            return Ok(false);
+        };
+        job.handle
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| std::io::Error::other("recovery worker stopped"))??;
+        self.recovery_revision = Some(job.revision);
+        Ok(true)
+    }
+
+    pub(super) fn save_recovery(&mut self) -> std::io::Result<bool> {
+        let finished = self.finish_recovery()?;
+        if !self.needs_recovery() {
+            return Ok(finished);
+        }
+        self.last_recovery = Instant::now();
+        let target = self.recovery_target();
         safety::atomic_write_private(&target, |file| self.buffer.write_to(file))?;
         self.recovery_revision = Some(self.buffer.revision());
         Ok(true)
@@ -146,10 +226,11 @@ impl Document {
 
     pub(super) fn reload(&mut self, path: &Path, stamp: safety::FileStamp) -> std::io::Result<()> {
         let (mut buffer, read_only, status) = open_document(path)?;
+        configure_undo_budget(&mut buffer);
         if let Some(selection) = self.buffer.selections().first() {
             buffer.set_selection(selection.head, selection.head);
         }
-        if self.recovery_revision.is_some() {
+        if self.recovery_revision.is_some() || self.recovery_job.is_some() {
             self.clear_recovery();
         }
         self.saved_revision = buffer.revision();
@@ -453,16 +534,6 @@ impl Editor {
         }
     }
 
-    pub(super) fn save_recovery(&mut self) -> bool {
-        match self.tabs.active.save_recovery() {
-            Ok(written) => written,
-            Err(err) => {
-                eprintln!("could not save recovery: {err}");
-                false
-            }
-        }
-    }
-
     pub(super) fn remember_position(&mut self) {
         if let Some(path) = self.tabs.active.path.clone() {
             let zoom = self.settings.font_size / DEFAULT_FONT_SIZE;
@@ -568,6 +639,24 @@ mod tests {
         assert!(recover_named_copy(&snapshot, &original, destination).is_err());
         assert_eq!(fs::read_to_string(&snapshot)?, "unsaved edits");
         assert_eq!(fs::read_to_string(&original)?, "disk contents");
+        Ok(())
+    }
+
+    #[test]
+    fn idle_recovery_finishes_before_clear_or_newer_write() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("draft.txt");
+        let mut doc = Document::blank();
+        doc.draft_recovery = Some(target.clone());
+        doc.buffer.insert_str("first");
+        assert!(doc.start_recovery());
+        doc.buffer.insert_str(" second");
+        assert!(doc.save_recovery()?);
+        assert_eq!(fs::read_to_string(&target)?, "first second");
+        doc.buffer.insert_str(" third");
+        assert!(doc.start_recovery());
+        doc.clear_recovery();
+        assert!(!target.exists());
         Ok(())
     }
 

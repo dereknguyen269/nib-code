@@ -337,38 +337,29 @@ impl Editor {
         // Find matches intersecting the visible lines (current one brighter).
         if self.find_open {
             let cur = self.find.current();
-            let win_start = self.tabs.active.buffer.line_start(first).unwrap_or(0);
-            let win_end = self
-                .tabs
-                .active
-                .buffer
-                .line_range(last.saturating_sub(1))
-                .map(|r| r.1)
-                .unwrap_or_else(|| self.tabs.active.buffer.len_bytes());
-            for m in &self.find.matches {
-                if m.start < win_start || m.start >= win_end {
+            for line in first..last {
+                let Some((ls, le)) = self.tabs.active.buffer.line_content_range(line) else {
                     continue;
-                }
-                let line = self.tabs.active.buffer.line_of_offset(m.start);
-                let (ls, le) = self
-                    .tabs
-                    .active
-                    .buffer
-                    .line_content_range(line)
-                    .unwrap_or((0, 0));
-                let (a, b) = (m.start.max(ls), m.end.min(le));
-                if a >= b {
-                    continue;
-                }
-                let y = line_y(line);
-                let x1 = editor_x + self.x_for_offset(line, a) - self.tabs.active.scroll_x_px;
-                let x2 = editor_x + self.x_for_offset(line, b) - self.tabs.active.scroll_x_px;
-                let color = if cur == Some(*m) {
-                    self.palette.match_current
-                } else {
-                    self.palette.match_other
                 };
-                paint_code(x1, y, (x2 - x1).max(2.0 * s), line_h, color);
+                let (start, end) = self
+                    .cache
+                    .window(line)
+                    .map_or((ls, le), |w| (w.start, w.end));
+                for m in self.find.visible_matches(start, end) {
+                    let (a, b) = (m.start.max(start), m.end.min(end));
+                    if a >= b {
+                        continue;
+                    }
+                    let y = line_y(line);
+                    let x1 = editor_x + self.x_for_offset(line, a) - self.tabs.active.scroll_x_px;
+                    let x2 = editor_x + self.x_for_offset(line, b) - self.tabs.active.scroll_x_px;
+                    let color = if cur == Some(*m) {
+                        self.palette.match_current
+                    } else {
+                        self.palette.match_other
+                    };
+                    paint_code(x1, y, (x2 - x1).max(2.0 * s), line_h, color);
+                }
             }
         }
         // Carets (+ IME preedit width/underline for the primary selection).
@@ -583,7 +574,8 @@ impl Editor {
                 let top = line_y(line);
                 areas.push(TextArea {
                     buffer: entry,
-                    left: editor_x - self.tabs.active.scroll_x_px,
+                    left: editor_x - self.tabs.active.scroll_x_px
+                        + self.cache.window(line).map_or(0.0, |w| w.x),
                     top,
                     scale: 1.0,
                     bounds: text_bounds,
@@ -727,6 +719,10 @@ impl Editor {
         match self.renderer.render_frame(&rects, &areas) {
             Ok(()) => {
                 let now = Instant::now();
+                if self.text_ready_ms.is_none() {
+                    self.text_ready_ms = Some(elapsed_ms());
+                    mark("nib:text_presented");
+                }
                 if let Some(prev) = self.prev_present.filter(|_| self.bench_target.is_some()) {
                     self.frame_times_ms
                         .push(now.duration_since(prev).as_secs_f64() * 1000.0);
@@ -751,8 +747,10 @@ impl Editor {
                 }
                 if let Some(target) = self.bench_target {
                     if self.presented_frames >= target {
-                        let interactive =
-                            self.focused_ms.or(self.text_ready_ms).unwrap_or(f64::NAN);
+                        let interactive = self
+                            .focused_ms
+                            .unwrap_or(0.0)
+                            .max(self.text_ready_ms.unwrap_or(f64::NAN));
                         let find_json = if self.find_open {
                             format!(
                                 ",\"find_total\":{},\"find_done\":{}",
