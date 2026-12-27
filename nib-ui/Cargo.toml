@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 nib-core = { path = "../nib-core" }
+unicode-segmentation = "1"
 winit = "0.30"
 glyphon = "0.11"
 # Fit fallback monospace faces to the terminal cell grid, including bold/italic.

@@ -93,6 +93,36 @@ impl Editor {
         None
     }
 
+    pub(super) fn show_problems(&mut self) {
+        let Some(path) = self.tabs.active.path.clone() else {
+            return;
+        };
+        if self.code_tools.diagnostic_document != Some(doc_version(&self.tabs.active)) {
+            self.run_code_tool(Action::Diagnose);
+            return;
+        }
+        let mut problems: Vec<_> = self.code_tools.diagnostics.iter().collect();
+        problems.sort_unstable_by_key(|(line, _)| **line);
+        if problems.is_empty() {
+            self.tabs.active.status_error = Some("No problems in current file.".into());
+            self.window.request_redraw();
+            return;
+        }
+        let items = problems
+            .into_iter()
+            .map(|(&line, message)| Item {
+                label: format!("Line {} · {}", line + 1, message),
+                location: Some(tools::Location {
+                    path: path.clone(),
+                    start: (line, 0),
+                    end: (line, 0),
+                }),
+                edit: None,
+            })
+            .collect();
+        self.show_items(items);
+    }
+
     pub(super) fn has_diagnostic(&self, line: usize) -> bool {
         self.code_tools.diagnostic_document == Some(doc_version(&self.tabs.active))
             && self.code_tools.diagnostics.contains_key(&line)
@@ -514,18 +544,31 @@ impl Editor {
                         picker.previewing = true;
                         picker.filter();
                     }
-                    Key::Named(NamedKey::Backspace) => {
-                        input.pop();
+                    Key::Named(
+                        NamedKey::Backspace
+                        | NamedKey::Delete
+                        | NamedKey::ArrowLeft
+                        | NamedKey::ArrowRight
+                        | NamedKey::Home
+                        | NamedKey::End,
+                    ) => {
+                        picker.replace_cursor.key(
+                            input,
+                            &mut picker.replace_select_all,
+                            &event.logical_key,
+                            self.modifiers_shift,
+                        );
                     }
-                    _ if !primary => {
+                    Key::Character(ref key) if primary && key.eq_ignore_ascii_case("a") => {
+                        picker.replace_select_all = true
+                    }
+                    _ if !primary && self.preedit.is_empty() => {
                         if let Some(text) = event
                             .text
                             .as_deref()
                             .filter(|text| !text.chars().any(char::is_control))
                         {
-                            if input.len() + text.len() <= 1024 {
-                                input.push_str(text);
-                            }
+                            picker.insert_text(text);
                         }
                     }
                     _ => {}
@@ -536,6 +579,8 @@ impl Editor {
             && !picker.query.is_empty()
         {
             picker.replacement_input = Some(String::new());
+            picker.replace_cursor.reset();
+            picker.replace_select_all = false;
         } else {
             return false;
         }

@@ -6,6 +6,7 @@ mod definition;
 pub mod editor;
 pub mod find;
 mod gpu;
+mod inline_input;
 mod macos_open;
 #[cfg(target_os = "macos")]
 mod macos_settings;

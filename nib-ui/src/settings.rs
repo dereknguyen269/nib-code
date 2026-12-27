@@ -60,6 +60,7 @@ pub const DEFAULT_FONT_SIZE: f32 = 14.0;
 pub struct Settings {
     pub font_size: f32,
     pub theme: Theme,
+    pub follow_system_theme: bool,
     pub font_family: FontFamily,
 }
 
@@ -68,6 +69,7 @@ impl Default for Settings {
         Self {
             font_size: DEFAULT_FONT_SIZE,
             theme: Theme::Dark,
+            follow_system_theme: false,
             font_family: FontFamily::JetBrainsMono,
         }
     }
@@ -97,6 +99,7 @@ impl Settings {
         if let Some(theme) = value["theme"].as_str().and_then(Theme::from_str) {
             settings.theme = theme;
         }
+        settings.follow_system_theme = value["follow_system_theme"].as_bool().unwrap_or(false);
         if let Some(font) = value["font_family"]
             .as_str()
             .and_then(FontFamily::from_name)
@@ -111,6 +114,7 @@ impl Settings {
             "font_family": self.font_family.name(),
             "font_size": self.font_size,
             "theme": self.theme.key(),
+            "follow_system_theme": self.follow_system_theme,
         });
         format!("{value:#}\n")
     }
@@ -131,6 +135,7 @@ mod tests {
         let s = Settings {
             font_size: 19.0,
             theme: Theme::Light,
+            follow_system_theme: true,
             font_family: FontFamily::Monaco,
         };
         let parsed = Settings::parse(&s.to_json());

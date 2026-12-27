@@ -57,6 +57,8 @@ const DELETE_LABEL: &str = if cfg!(target_os = "macos") {
 
 #[derive(Clone, Copy)]
 enum Action {
+    NewFile,
+    NewFolder,
     CopyPath,
     CopyRelativePath,
     Rename,
@@ -69,6 +71,8 @@ enum Action {
 }
 
 const ITEM_ACTIONS: &[(Action, &str)] = &[
+    (Action::NewFile, "New File Here…"),
+    (Action::NewFolder, "New Folder Here…"),
     (Action::CopyPath, "Copy Path"),
     (Action::CopyRelativePath, "Copy Relative Path"),
     (Action::Rename, "Rename"),
@@ -79,6 +83,8 @@ const ITEM_ACTIONS: &[(Action, &str)] = &[
     (Action::SmallerText, "Smaller Tree Text"),
 ];
 const ROOT_ACTIONS: &[(Action, &str)] = &[
+    (Action::NewFile, "New File Here…"),
+    (Action::NewFolder, "New Folder Here…"),
     (Action::CopyPath, "Copy Path"),
     (Action::CopyRelativePath, "Copy Relative Path"),
     (Action::RemoveFolder, "Remove from Workspace"),
@@ -259,18 +265,21 @@ fn clamp_boundary(text: &str, mut pos: usize) -> usize {
 
 fn prev_boundary(text: &str, pos: usize) -> usize {
     let pos = clamp_boundary(text, pos);
-    text[..pos]
-        .char_indices()
-        .next_back()
-        .map_or(0, |(index, _)| index)
+    use unicode_segmentation::UnicodeSegmentation;
+    text.grapheme_indices(true)
+        .map(|(index, _)| index)
+        .take_while(|&index| index < pos)
+        .last()
+        .unwrap_or(0)
 }
 
 fn next_boundary(text: &str, pos: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
     let pos = clamp_boundary(text, pos);
-    text[pos..]
-        .chars()
-        .next()
-        .map_or(text.len(), |c| pos + c.len_utf8())
+    text.grapheme_indices(true)
+        .map(|(index, _)| index)
+        .find(|&index| index > pos)
+        .unwrap_or(text.len())
 }
 
 fn rename_insert(text: &str) -> String {
@@ -281,11 +290,108 @@ fn rename_insert(text: &str) -> String {
 }
 
 impl Editor {
+    pub(super) fn focus_explorer(&mut self) {
+        self.close_menus();
+        self.close_find();
+        self.terminal.focused = false;
+        self.sidebar_open = true;
+        self.reveal_active_file();
+        self.tree_focus = self.workspace.as_ref().and_then(|tree| {
+            self.tabs
+                .active
+                .path
+                .as_ref()
+                .filter(|path| tree.rows.iter().any(|row| &row.path == *path))
+                .cloned()
+                .or_else(|| tree.rows.first().map(|row| row.path.clone()))
+        });
+        self.window.request_redraw();
+    }
+
+    pub(super) fn handle_explorer_key(&mut self, key: &Key) -> bool {
+        let Some(path) = self.tree_focus.clone() else {
+            return false;
+        };
+        if self.tree_width() == 0.0 || matches!(key, Key::Named(NamedKey::Escape | NamedKey::Tab)) {
+            self.tree_focus = None;
+            self.window.request_redraw();
+            return true;
+        }
+        let visible = self.tree_visible_rows();
+        let Some(tree) = &mut self.workspace else {
+            self.tree_focus = None;
+            return false;
+        };
+        let Some(index) = tree.rows.iter().position(|row| row.path == path) else {
+            self.tree_focus = None;
+            return false;
+        };
+        let row = &tree.rows[index];
+        let target = match key {
+            Key::Named(NamedKey::ArrowUp) => index.saturating_sub(1),
+            Key::Named(NamedKey::ArrowDown) => (index + 1).min(tree.rows.len() - 1),
+            Key::Named(NamedKey::Home) => 0,
+            Key::Named(NamedKey::End) => tree.rows.len() - 1,
+            Key::Named(NamedKey::ArrowLeft) if row.expanded => {
+                if let Err(err) = tree.toggle(index) {
+                    self.tabs.active.status_error = Some(err.to_string());
+                }
+                index
+            }
+            Key::Named(NamedKey::ArrowLeft) => (0..index)
+                .rev()
+                .find(|&i| tree.rows[i].depth < row.depth)
+                .unwrap_or(index),
+            Key::Named(NamedKey::ArrowRight | NamedKey::Enter) if row.directory => {
+                if !row.expanded {
+                    if let Err(err) = tree.toggle(index) {
+                        self.tabs.active.status_error = Some(err.to_string());
+                    }
+                    index
+                } else if matches!(key, Key::Named(NamedKey::ArrowRight))
+                    && index + 1 < tree.rows.len()
+                    && tree.rows[index + 1].depth > tree.rows[index].depth
+                {
+                    index + 1
+                } else {
+                    index
+                }
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.tree_focus = None;
+                self.load_path(&path);
+                return true;
+            }
+            Key::Named(NamedKey::F2) => {
+                if row.depth > 0 {
+                    self.start_tree_rename(&path);
+                }
+                return true;
+            }
+            _ => return true,
+        };
+        let target_path = tree.rows[target].path.clone();
+        let _ = tree.reveal(&target_path, visible);
+        self.tree_focus = Some(target_path);
+        self.tree_cache.clear();
+        self.window.request_redraw();
+        true
+    }
+
+    pub(super) fn reveal_active_file(&mut self) {
+        let visible = self.tree_visible_rows();
+        if let (Some(tree), Some(path)) = (&mut self.workspace, &self.tabs.active.path) {
+            match tree.reveal(path, visible) {
+                Ok(true) => self.tree_cache.clear(),
+                Ok(false) => {}
+                Err(err) => self.tabs.active.status_error = Some(format!("Explorer: {err}")),
+            }
+        }
+    }
+
     pub(super) fn in_tree(&self, pos: PhysicalPosition<f64>) -> bool {
         (0.0..self.tree_width() as f64).contains(&pos.x)
-            && (self.tree_top() as f64
-                ..(self.renderer.height as f32 - STATUS_H * self.scale()) as f64)
-                .contains(&pos.y)
+            && (self.tree_top() as f64..self.search_top() as f64).contains(&pos.y)
     }
 
     pub(super) fn tree_row_at(&self, pos: PhysicalPosition<f64>) -> Option<usize> {
@@ -822,6 +928,49 @@ impl Editor {
 
     fn apply_tree_action(&mut self, action: Action, path: &Path) {
         let result = match action {
+            Action::NewFile | Action::NewFolder => {
+                let folder = if path.is_dir() {
+                    path
+                } else {
+                    path.parent().unwrap_or(path)
+                };
+                let is_dir = matches!(action, Action::NewFolder);
+                let dialog = rfd::FileDialog::new()
+                    .set_parent(&*self.window)
+                    .set_directory(folder)
+                    .set_title(if is_dir {
+                        "Create Folder"
+                    } else {
+                        "Create File"
+                    })
+                    .set_file_name(if is_dir { "New Folder" } else { "untitled.txt" });
+                if let Some(destination) = dialog.save_file() {
+                    let result = if is_dir {
+                        fs::create_dir(&destination)
+                    } else {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&destination)
+                            .map(drop)
+                    };
+                    if result.is_ok() {
+                        self.refresh_tree(None);
+                        if !is_dir {
+                            self.load_path(&destination);
+                        } else {
+                            let visible = self.tree_visible_rows();
+                            if let Some(tree) = &mut self.workspace {
+                                let _ = tree.reveal(&destination, visible);
+                            }
+                            self.tree_cache.clear();
+                        }
+                    }
+                    result
+                } else {
+                    Ok(())
+                }
+            }
             Action::CopyPath | Action::CopyRelativePath => {
                 let relative = matches!(action, Action::CopyRelativePath);
                 let path = if relative {

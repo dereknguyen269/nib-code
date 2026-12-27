@@ -49,7 +49,7 @@ impl Palette {
             border: fill(0x2a2e37, 0xd9dfea),
             hover: fill(0x20232b, 0xe8edf7),
             active_line: fill(0x191c22, 0xf3f6fd),
-            selection: fill(0x344666, 0xdbe4ff),
+            selection: fill(0x263750, 0xe6edff),
             accent: fill(0x8ab4ff, 0x4258bf),
             selected: fill(0x262a33, 0xdbe4ff),
             selected_text: text(0xffffff, 0x15275d),
@@ -58,9 +58,9 @@ impl Palette {
             git_change: fill(0x74c991, 0x23714a),
             git_delete: fill(0xff9a86, 0xa93833),
             caret: fill(0x8ab4ff, 0x087467),
-            scrollbar: fill(0x3b465e, 0xa6b1c6),
+            scrollbar: fill(0x728099, 0x748199),
             match_other: fill(0x3f3227, 0xffedbf),
-            match_current: fill(0x59422a, 0xffd888),
+            match_current: fill(0x43301e, 0xffe7a9),
             shadow: [
                 0.0,
                 0.0,
@@ -91,4 +91,27 @@ fn linear(hex: u32) -> [f32; 4] {
         }
     });
     [r, g, b, 1.0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: [f32; 4]) -> f32 {
+        c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
+    }
+
+    fn ratio(a: [f32; 4], b: [f32; 4]) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn scrollbars_have_essential_control_contrast() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let p = Palette::new(theme);
+            assert!(ratio(p.scrollbar, p.canvas) >= 3.0);
+            assert!(ratio(p.scrollbar, p.sidebar) >= 3.0);
+        }
+    }
 }

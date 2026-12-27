@@ -316,19 +316,34 @@ fn preview_frame(area: Bounds, height: f32, scale: f32, flipped: bool) -> NSRect
 }
 
 impl Editor {
+    pub(super) fn markdown_visible(&self) -> bool {
+        self.markdown_preview.is_some()
+            && self.renderer.width as f32 - self.tree_width()
+                >= (self.minimum_pane_width() + 240.0 + DIVIDER_WIDTH) * self.scale()
+    }
+
     pub(super) fn markdown_split_x(&self) -> f32 {
-        split_position(
+        let split = split_position(
             self.renderer.width as f32,
             self.tree_width(),
             self.scale(),
             self.markdown_preview
                 .as_ref()
                 .map_or(0.5, |preview| preview.fraction),
-        )
+        );
+        if self.markdown_visible() {
+            split.clamp(
+                self.tree_width()
+                    + (self.minimum_pane_width() + DIVIDER_WIDTH * 0.5) * self.scale(),
+                self.renderer.width as f32 - (240.0 + DIVIDER_WIDTH * 0.5) * self.scale(),
+            )
+        } else {
+            split
+        }
     }
 
     pub(super) fn over_markdown_divider(&self, pos: PhysicalPosition<f64>) -> bool {
-        self.markdown_preview.is_some()
+        self.markdown_visible()
             && (pos.x as f32 - self.markdown_split_x()).abs() <= DIVIDER_WIDTH * self.scale() * 0.5
             && pos.y as f32 >= self.tab_bottom()
             && (pos.y as f32) < self.renderer.height as f32 - STATUS_H * self.scale()
@@ -351,7 +366,7 @@ impl Editor {
         };
         let left = self.markdown_split_x() + DIVIDER_WIDTH * self.scale() * 0.5;
         let top = self.tab_bottom() + PREVIEW_HEADER * self.scale();
-        let bottom = self.renderer.height as f32 - STATUS_H * self.scale();
+        let bottom = self.search_top();
         unsafe {
             if let Some(parent) = preview.web_view.superview() {
                 let frame = preview_frame(
@@ -367,14 +382,17 @@ impl Editor {
                 );
                 preview.web_view.setFrame(frame);
                 preview.web_view.setHidden(
-                    self.menu_size().1 > 0.0 || self.tree_menu.is_some() || bottom <= top,
+                    !self.markdown_visible()
+                        || self.menu_size().1 > 0.0
+                        || self.tree_menu.is_some()
+                        || bottom <= top,
                 );
             }
         }
     }
 
     pub(super) fn draw_markdown_preview(&self, rects: &mut Vec<Rect>, labels: &mut Vec<Label>) {
-        if self.markdown_preview.is_none() {
+        if !self.markdown_visible() {
             return;
         }
         let s = self.scale();
@@ -382,7 +400,7 @@ impl Editor {
         let left = split + DIVIDER_WIDTH * s * 0.5;
         let width = self.renderer.width as f32 - left;
         let top = self.tab_bottom();
-        let height = self.renderer.height as f32 - STATUS_H * s - top;
+        let height = self.search_top() - top;
         Bounds::new(
             split - DIVIDER_WIDTH * s * 0.5,
             top,
@@ -404,10 +422,10 @@ impl Editor {
     }
 
     pub(super) fn click_markdown_preview(&mut self, pos: PhysicalPosition<f64>) -> bool {
-        if self.markdown_preview.is_none()
+        if !self.markdown_visible()
             || (pos.x as f32) < self.editor_right()
             || (pos.y as f32) < self.tab_bottom()
-            || pos.y as f32 >= self.renderer.height as f32 - STATUS_H * self.scale()
+            || pos.y as f32 >= self.search_top()
         {
             return false;
         }

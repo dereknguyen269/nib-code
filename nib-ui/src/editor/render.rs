@@ -27,7 +27,7 @@ impl Editor {
         let editor_x = gutter + TEXT_PAD * s;
         let source_right = self.editor_right();
         let editor_right = source_right - (SCROLLBAR_W + TEXT_PAD) * s;
-        let status_h = STATUS_H * s;
+        let search_top = self.search_top();
         let line_h = self.line_h_px();
 
         // Advance the find scan within this frame's budget.
@@ -48,7 +48,11 @@ impl Editor {
             .active
             .buffer
             .offset_to_line_col(self.primary_head());
-        let preedit = if self.terminal_active() {
+        let preedit = if self.terminal_active()
+            || self.find_focused
+            || self.quick_open.is_some()
+            || self.tree_rename.is_some()
+        {
             String::new()
         } else {
             self.preedit.clone()
@@ -65,6 +69,8 @@ impl Editor {
         self.layout_visible_tabs();
         // Bar/preedit text buffers (rebuilt only when their string changes).
         let editor_font_size = self.settings.font_size * s;
+        let toolbar_start = self.toolbar_page_start();
+        let toolbar_count = self.toolbar_page_size();
         if let Some(fs) = self.renderer.font_system.as_mut() {
             if let Some(tree) = &self.workspace {
                 let max_indent = (tree_w / s - 80.0).max(0.0);
@@ -131,11 +137,20 @@ impl Editor {
                         if picker.previewing {
                             format!("Preview: {:?} → {:?}", picker.query, value)
                         } else {
-                            format!("Replace {:?} with: {}▏", picker.query, value)
+                            format!(
+                                "Replace {:?} with: {}",
+                                picker.query,
+                                picker.replace_cursor.display(
+                                    value,
+                                    picker.replace_select_all,
+                                    &self.preedit,
+                                    54
+                                )
+                            )
                         }
                     } else if picker.mode == SearchMode::Text && !picker.query.is_empty() {
                         format!(
-                            "{}{}▏",
+                            "{}{}",
                             if picker.regex {
                                 "[Regex] "
                             } else if picker.case_sensitive {
@@ -143,11 +158,16 @@ impl Editor {
                             } else {
                                 ""
                             },
-                            picker.query
+                            picker.cursor.display(
+                                &picker.query,
+                                picker.select_all,
+                                &self.preedit,
+                                70
+                            )
                         )
                     } else if picker.searching_commands() && picker.query == ">" {
                         "> Search commands… ▏".into()
-                    } else if picker.query.is_empty() {
+                    } else if picker.query.is_empty() && self.preedit.is_empty() {
                         match picker.mode {
                             SearchMode::Files => "Search files or type > for commands…  ▏".into(),
                             SearchMode::Functions => "Search functions…  ▏".into(),
@@ -156,7 +176,9 @@ impl Editor {
                             SearchMode::Items => "Filter results…  ▏".into(),
                         }
                     } else {
-                        format!("{}▏", picker.query)
+                        picker
+                            .cursor
+                            .display(&picker.query, picker.select_all, &self.preedit, 70)
                     }];
                     if picker.results.is_empty() {
                         labels.push(picker.empty_label().into());
@@ -194,6 +216,8 @@ impl Editor {
                 } else if let Some(menu) = self.toolbar_menu {
                     menu.actions()
                         .iter()
+                        .skip(toolbar_start)
+                        .take(toolbar_count)
                         .map(|command| {
                             let name = command.label();
                             let key = command.shortcut();
@@ -375,7 +399,13 @@ impl Editor {
             }
             let y = line_y(line);
             let mut x = editor_x + self.x_for_offset(line, sel.head) - self.tabs.active.scroll_x_px;
-            if i == 0 && !self.preedit.is_empty() && !self.terminal_active() {
+            if i == 0
+                && !self.preedit.is_empty()
+                && !self.terminal_active()
+                && !self.find_focused
+                && self.quick_open.is_none()
+                && self.tree_rename.is_none()
+            {
                 paint_code(
                     x,
                     y + line_h - 3.0 * s,
@@ -415,10 +445,25 @@ impl Editor {
         }
         if let Some(tree) = self.workspace.as_ref().filter(|_| tree_w > 0.0) {
             let hovered = self.cursor_pos.and_then(|pos| self.tree_row_at(pos));
+            if tree.rows.len() > tree_visible {
+                let track = (self.search_top() - tree_top).max(1.0);
+                let thumb = (track * tree_visible as f32 / tree.rows.len() as f32)
+                    .max(16.0 * s)
+                    .min(track);
+                let max_scroll = tree.rows.len().saturating_sub(tree_visible).max(1) as f32;
+                let y =
+                    tree_top + (track - thumb) * (tree.scroll_rows / max_scroll).clamp(0.0, 1.0);
+                Bounds::new(tree_w - 5.0 * s, y, 3.0 * s, thumb).fill(
+                    &mut rects,
+                    1.5 * s,
+                    self.palette.scrollbar,
+                );
+            }
             for (slot, index) in tree_rows.clone().enumerate() {
                 let y = tree_top + slot as f32 * tree_row_h;
                 let row = &tree.rows[index];
                 let active = self.tabs.active.path.as_ref() == Some(&row.path);
+                let focused = self.tree_focus.as_ref() == Some(&row.path);
                 let context = self
                     .tree_menu
                     .as_ref()
@@ -431,7 +476,22 @@ impl Editor {
                     self.palette.sidebar
                 };
                 let icon_x = self.tree_icon_x(row.depth);
-                if base != self.palette.sidebar {
+                if focused {
+                    Bounds::new(
+                        icon_x,
+                        y + s,
+                        (tree_w - icon_x - 12.0 * s).max(0.0),
+                        tree_row_h - 2.0 * s,
+                    )
+                    .fill(&mut rects, 4.0 * s, self.palette.accent);
+                    Bounds::new(
+                        icon_x + s,
+                        y + 2.0 * s,
+                        (tree_w - icon_x - 14.0 * s).max(0.0),
+                        tree_row_h - 4.0 * s,
+                    )
+                    .fill(&mut rects, 3.0 * s, self.palette.sidebar);
+                } else if base != self.palette.sidebar {
                     Bounds::new(
                         icon_x,
                         y + s,
@@ -467,7 +527,21 @@ impl Editor {
                         3.0 * s,
                         self.palette.panel,
                     );
-                    if let Some(buffer) = self.tree_rename_buffer.as_ref().map(|entry| &entry.3) {
+                    if !self.preedit.is_empty() {
+                        let (start, end) = rename.selection();
+                        let composing = format!(
+                            "{}{}▏{}",
+                            &rename.text[..start],
+                            self.preedit,
+                            &rename.text[end..]
+                        );
+                        labels.push(
+                            Bounds::new(text_left, y, field_w, tree_row_h)
+                                .label(composing, self.palette.text),
+                        );
+                    } else if let Some(buffer) =
+                        self.tree_rename_buffer.as_ref().map(|entry| &entry.3)
+                    {
                         let line_h = buffer.metrics().line_height;
                         let text_top = y + (tree_row_h - line_h) * 0.5;
                         let (sel_start, sel_end) = rename.selection();
@@ -616,7 +690,9 @@ impl Editor {
                     .tree_rename
                     .as_ref()
                     .is_some_and(|rename| rename.path == tree.rows[index].path);
-                let buffer = if renaming {
+                let buffer = if renaming && !self.preedit.is_empty() {
+                    None
+                } else if renaming {
                     self.tree_rename_buffer.as_ref().map(|entry| &entry.3)
                 } else {
                     self.tree_cache.get(&index)
@@ -634,7 +710,7 @@ impl Editor {
                             left: 0,
                             top: tree_top as i32,
                             right: (tree_w - 8.0 * s) as i32,
-                            bottom: (h - status_h) as i32,
+                            bottom: search_top as i32,
                         },
                         default_color: if renaming {
                             self.palette.text
@@ -661,12 +737,14 @@ impl Editor {
                 .flat_map(|area| file_tree::clip_menu(area, bounds))
                 .collect();
             for (i, b) in self.menu_cache.iter().enumerate() {
-                let command = self
-                    .quick_open
-                    .as_ref()
-                    .and_then(|picker| picker.results.get(i.checked_sub(1)?)?.command);
+                let command = self.quick_open.as_ref().and_then(|picker| {
+                    picker
+                        .results
+                        .get(picker.visible_start() + i.checked_sub(1)?)?
+                        .command
+                });
                 let disabled = command
-                    .or_else(|| self.toolbar_menu?.actions().get(i).copied())
+                    .or_else(|| self.toolbar_menu?.actions().get(toolbar_start + i).copied())
                     .is_some_and(|command| !self.action_enabled(command));
                 areas.push(TextArea {
                     buffer: b,
@@ -688,7 +766,12 @@ impl Editor {
                 });
             }
         }
-        if !self.preedit.is_empty() && menu_h == 0.0 && !self.terminal_active() {
+        if !self.preedit.is_empty()
+            && menu_h == 0.0
+            && !self.terminal_active()
+            && !self.find_focused
+            && self.tree_rename.is_none()
+        {
             if let (Some(sel), Some((_, b))) = (sels.first(), &self.preedit_cache) {
                 let (line, _) = self.tabs.active.buffer.offset_to_line_col(sel.head);
                 let y = line_y(line);

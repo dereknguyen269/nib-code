@@ -63,7 +63,7 @@ impl FindLayout {
         if writable {
             item(ToggleReplace, BAR_PAD, 0.0, 27.0);
         }
-        let query_right = right - if compact { 87.0 } else { 267.0 };
+        let query_right = right - if compact { 30.0 } else { 267.0 };
         item(Query, query_left, 0.0, query_right - query_left);
         let options_left = if compact { BAR_PAD } else { query_right + 6.0 };
         let options_y = if compact { ROW_H } else { 0.0 };
@@ -75,13 +75,19 @@ impl FindLayout {
             options_left + 97.0,
             options_y,
             if compact {
-                right - options_left - 97.0
+                (right - options_left - 97.0 - 54.0).max(1.0)
             } else {
                 76.0
             },
         );
-        for (index, control) in [Previous, Next, Close].into_iter().enumerate() {
-            item(control, right - 81.0 + index as f32 * 27.0, 0.0, 25.0);
+        if compact {
+            item(Close, right - 25.0, 0.0, 25.0);
+            item(Previous, right - 54.0, ROW_H, 25.0);
+            item(Next, right - 27.0, ROW_H, 25.0);
+        } else {
+            for (index, control) in [Previous, Next, Close].into_iter().enumerate() {
+                item(control, right - 81.0 + index as f32 * 27.0, 0.0, 25.0);
+            }
         }
         if replace {
             let y = ROW_H * if compact { 2.0 } else { 1.0 };
@@ -98,9 +104,23 @@ impl FindLayout {
 }
 
 impl Editor {
+    fn search_bar_left(&self) -> f32 {
+        // At narrow window sizes use the full width below the editor/tree.
+        // A compact replace form otherwise consumes nearly the entire editor.
+        if (self.renderer.width as f32 - self.tree_width()) / self.scale() < COMPACT_WIDTH {
+            0.0
+        } else {
+            self.tree_width()
+        }
+    }
+
+    fn search_bar_width(&self) -> f32 {
+        self.renderer.width as f32 - self.search_bar_left()
+    }
+
     pub(super) fn search_bar_height(&self) -> f32 {
         let rows = if self.find_open {
-            let width = (self.editor_right() - self.tree_width()) / self.scale();
+            let width = self.search_bar_width() / self.scale();
             1 + u8::from(width < COMPACT_WIDTH)
                 + u8::from(self.find.replace_mode) * (1 + u8::from(width < STACKED_REPLACE_WIDTH))
         } else {
@@ -111,9 +131,9 @@ impl Editor {
 
     fn find_layout(&self) -> FindLayout {
         FindLayout::new(
-            self.tree_width(),
+            self.search_bar_left(),
             self.search_top(),
-            self.editor_right() - self.tree_width(),
+            self.search_bar_width(),
             self.scale(),
             self.find.replace_mode,
             !self.tabs.active.read_only,
@@ -159,6 +179,7 @@ impl Editor {
                 self.preedit.clear();
                 self.find_focused = true;
                 self.find.select_all = false;
+                self.find.cursor.reset();
                 self.find.focus = if control == Query {
                     Field::Query
                 } else {
@@ -169,6 +190,7 @@ impl Editor {
                 self.find.replace_mode = !self.find.replace_mode;
                 if !self.find.replace_mode {
                     self.find.focus = Field::Query;
+                    self.find.cursor.reset();
                     self.find.select_all = false;
                 }
                 self.ensure_cursor_visible();
@@ -202,8 +224,8 @@ impl Editor {
         let s = self.scale();
         let p = self.palette;
         let y = self.search_top();
-        let left = self.tree_width();
-        let width = self.editor_right() - left;
+        let left = self.search_bar_left();
+        let width = self.search_bar_width();
         Bounds::new(left, y, width, self.search_bar_height()).fill(rects, 0.0, p.header);
         Bounds::new(left, y, width, s).fill(rects, 0.0, p.border);
         if let Some(query) = self.goto.as_ref().filter(|_| !self.find_open) {
@@ -242,26 +264,26 @@ impl Editor {
                 let focused = self.find_focused && field == self.find.focus;
                 bounds.fill(rects, 6.0 * s, if focused { p.accent } else { p.border });
                 bounds.inset(s, s).fill(rects, 5.0 * s, p.input);
-                let selected = focused && self.find.select_all && !text.is_empty();
+                let selected =
+                    focused && self.find.select_all && !text.is_empty() && self.preedit.is_empty();
                 if selected {
                     bounds
                         .inset(4.0 * s, 3.0 * s)
                         .fill(rects, 3.0 * s, p.selection);
                 }
                 let chars = ((bounds.w / s - 20.0) / 6.6) as usize;
-                let label = if text.is_empty() {
+                let label = if focused && (!text.is_empty() || !self.preedit.is_empty()) {
+                    self.find
+                        .cursor
+                        .display(text, self.find.select_all, &self.preedit, chars)
+                } else if text.is_empty() {
                     if focused {
                         format!("▏ {placeholder}")
                     } else {
                         placeholder.into()
                     }
                 } else {
-                    let fitted = fit_monospace(text, chars);
-                    if focused && !selected {
-                        format!("{fitted}▏")
-                    } else {
-                        fitted
-                    }
+                    fit_monospace(text, chars)
                 };
                 labels.push(
                     bounds
@@ -308,9 +330,16 @@ mod tests {
 
     #[test]
     fn find_controls_fit_on_narrow_and_wide_editor_panes() {
-        for width in [160.0, 239.0, 240.0, 270.0, 429.0, 430.0, 800.0] {
+        for width in [320.0, 429.0, 430.0, 480.0, 800.0] {
             for replace in [false, true] {
                 let layout = FindLayout::new(0.0, 0.0, width, 1.0, replace, true);
+                let query = layout
+                    .controls
+                    .iter()
+                    .find(|(c, _)| *c == FindControl::Query)
+                    .unwrap()
+                    .1;
+                assert!(query.w >= 110.0, "{width}: query width {}", query.w);
                 for (index, (_, bounds)) in layout.controls.iter().enumerate() {
                     assert!(bounds.x >= 0.0 && bounds.w > 0.0 && bounds.x + bounds.w <= width);
                     for (_, other) in &layout.controls[..index] {

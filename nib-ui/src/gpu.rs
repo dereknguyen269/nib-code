@@ -300,6 +300,28 @@ impl Renderer {
         )
     }
 
+    pub(crate) fn apply_monospace_family(
+        &mut self,
+        requested: crate::settings::FontFamily,
+    ) -> bool {
+        use glyphon::cosmic_text::fontdb;
+        let Some(fonts) = self.font_system.as_mut() else {
+            return false;
+        };
+        let name = requested.name();
+        let available = fonts
+            .db()
+            .query(&fontdb::Query {
+                families: &[fontdb::Family::Name(name)],
+                ..Default::default()
+            })
+            .is_some();
+        fonts
+            .db_mut()
+            .set_monospace_family(if available { name } else { "JetBrains Mono" });
+        available
+    }
+
     /// Build mutable text resources per window from the shared font database.
     /// Called after the first (chrome-only) frame has been presented.
     pub fn init_text(&mut self) {

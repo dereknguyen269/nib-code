@@ -3,9 +3,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-const HEADER: &[u8] = b"nib-session-v3\0";
+const HEADER: &[u8] = b"nib-session-v4\0";
+const V3_HEADER: &[u8] = b"nib-session-v3\0";
 const V2_HEADER: &[u8] = b"nib-session-v2\0";
 const RECENT_LIMIT: usize = 8;
+pub(crate) const OPEN_TAB_LIMIT: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Position {
@@ -14,11 +16,26 @@ pub struct Position {
     pub y: f32,
 }
 
-#[derive(Default)]
 pub struct Session {
     pub active: Option<PathBuf>,
     pub roots: Vec<PathBuf>,
     pub recent: Vec<(PathBuf, Position)>,
+    pub tabs: Vec<(PathBuf, Position)>,
+    pub sidebar_open: bool,
+    pub split: Option<(PathBuf, f32)>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            active: None,
+            roots: Vec::new(),
+            recent: Vec::new(),
+            tabs: Vec::new(),
+            sidebar_open: true,
+            split: None,
+        }
+    }
 }
 
 impl Session {
@@ -26,7 +43,7 @@ impl Session {
         let dir = safety::support_dir();
         let bytes = fs::read(dir.join("session.txt")).unwrap_or_default();
         let mut session = Self::decode(&bytes);
-        if !bytes.starts_with(HEADER) {
+        if !bytes.starts_with(HEADER) && !bytes.starts_with(V3_HEADER) {
             session.roots.extend(
                 fs::read(dir.join("workspace.txt"))
                     .ok()
@@ -61,7 +78,17 @@ impl Session {
             bytes.extend_from_slice(root.as_os_str().as_encoded_bytes());
             bytes.push(0);
         }
-        for (path, position) in &self.recent {
+        bytes.push(if self.sidebar_open { b'1' } else { b'0' });
+        bytes.push(0);
+        if let Some((path, fraction)) = &self.split {
+            bytes.extend_from_slice(format!("{fraction}\t").as_bytes());
+            bytes.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        }
+        bytes.push(0);
+        let count = self.tabs.len().min(OPEN_TAB_LIMIT);
+        bytes.extend_from_slice(count.to_string().as_bytes());
+        bytes.push(0);
+        for (path, position) in self.tabs.iter().take(count).chain(&self.recent) {
             bytes.extend_from_slice(
                 format!("{}\t{}\t{}\t", position.caret, position.x, position.y).as_bytes(),
             );
@@ -72,8 +99,9 @@ impl Session {
     }
 
     fn decode(bytes: &[u8]) -> Self {
-        let v3 = bytes.strip_prefix(HEADER);
-        let Some(body) = v3.or_else(|| bytes.strip_prefix(V2_HEADER)) else {
+        let v4 = bytes.strip_prefix(HEADER);
+        let v3 = bytes.strip_prefix(V3_HEADER);
+        let Some(body) = v4.or(v3).or_else(|| bytes.strip_prefix(V2_HEADER)) else {
             // The original session stored a single path, caret, and vertical scroll.
             let mut session = Self::default();
             if let Ok(text) = std::str::from_utf8(bytes) {
@@ -95,7 +123,7 @@ impl Session {
 
         let mut records = body.split(|&byte| byte == 0);
         let active = records.next().and_then(decode_path);
-        let roots = if v3.is_some() {
+        let roots = if v4.is_some() || v3.is_some() {
             let count = records
                 .next()
                 .and_then(|field| std::str::from_utf8(field).ok())
@@ -109,20 +137,51 @@ impl Session {
         } else {
             Vec::new()
         };
+        let decode_record = |record: &[u8]| {
+            let mut fields = record.splitn(4, |&byte| byte == b'\t');
+            let caret = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+            let x = scroll(std::str::from_utf8(fields.next()?).ok()?);
+            let y = scroll(std::str::from_utf8(fields.next()?).ok()?);
+            Some((decode_path(fields.next()?)?, Position { caret, x, y }))
+        };
+        let (sidebar_open, split, tabs) = if v4.is_some() {
+            let sidebar = records.next() != Some(b"0");
+            let split = records.next().and_then(|record| {
+                let mut fields = record.splitn(2, |&byte| byte == b'\t');
+                let fraction = std::str::from_utf8(fields.next()?)
+                    .ok()?
+                    .parse::<f32>()
+                    .ok()?;
+                let path = decode_path(fields.next()?)?;
+                fraction
+                    .is_finite()
+                    .then_some((path, fraction.clamp(0.0, 1.0)))
+            });
+            let count = records
+                .next()
+                .and_then(|field| std::str::from_utf8(field).ok())
+                .and_then(|field| field.parse::<usize>().ok())
+                .unwrap_or(0);
+            let tabs = records
+                .by_ref()
+                .take(count.min(OPEN_TAB_LIMIT))
+                .filter_map(decode_record)
+                .collect();
+            (sidebar, split, tabs)
+        } else {
+            (true, None, Vec::new())
+        };
         let recent = records
-            .filter_map(|record| {
-                let mut fields = record.splitn(4, |&byte| byte == b'\t');
-                let caret = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-                let x = scroll(std::str::from_utf8(fields.next()?).ok()?);
-                let y = scroll(std::str::from_utf8(fields.next()?).ok()?);
-                Some((decode_path(fields.next()?)?, Position { caret, x, y }))
-            })
+            .filter_map(decode_record)
             .take(RECENT_LIMIT)
             .collect();
         Self {
             active,
             roots,
             recent,
+            tabs,
+            sidebar_open,
+            split,
         }
     }
 }
@@ -170,7 +229,16 @@ mod tests {
         session.active = Some(path.clone());
         session.roots = ["/first", "/second\nfolder"].map(PathBuf::from).to_vec();
 
+        session.tabs = vec![
+            (path.clone(), position),
+            (PathBuf::from("other.rs"), Position::default()),
+        ];
+        session.sidebar_open = false;
+        session.split = Some((PathBuf::from("other.rs"), 0.7));
         let reopened = Session::decode(&session.encode());
+        assert_eq!(reopened.tabs, session.tabs);
+        assert_eq!(reopened.split, session.split);
+        assert!(!reopened.sidebar_open);
         assert_eq!(reopened.active, Some(path.clone()));
         assert_eq!(reopened.recent.len(), RECENT_LIMIT);
         assert_eq!(reopened.recent[0], (path, position));

@@ -271,6 +271,19 @@ impl Tabs {
         self.parked[index].as_mut().unwrap_or(&mut self.active)
     }
 
+    pub(super) fn reorder(&mut self, from: usize, to: usize) {
+        if from >= self.len() || to >= self.len() || from == to {
+            return;
+        }
+        let entry = self.parked.remove(from);
+        self.parked.insert(to, entry);
+        self.index = self
+            .parked
+            .iter()
+            .position(Option::is_none)
+            .expect("one active tab");
+    }
+
     pub(super) fn select(&mut self, index: usize) {
         let document = self.parked[index].take().unwrap();
         self.parked[self.index] = Some(std::mem::replace(&mut self.active, document));
@@ -534,6 +547,64 @@ impl Editor {
         }
     }
 
+    /// Restore the named documents of the last workspace, without loading
+    /// unbounded data or changing the existing crash-recovery workflow.
+    pub(super) fn restore_named_tabs(
+        &mut self,
+        saved: Vec<(PathBuf, Position)>,
+        active: Option<PathBuf>,
+        sidebar: bool,
+        split: Option<(PathBuf, f32)>,
+    ) {
+        self.sidebar_open = sidebar;
+        let zoom = self.settings.font_size / DEFAULT_FONT_SIZE;
+        let mut remaining = 256 * 1024 * 1024u64;
+        let mut skipped = 0;
+        let mut order = Vec::new();
+        for (path, position) in saved {
+            let Some(meta) = fs::metadata(&path).ok().filter(|meta| meta.is_file()) else {
+                skipped += 1;
+                continue;
+            };
+            if self.tab_for_path(&path).is_none() {
+                if meta.len() > remaining {
+                    skipped += 1;
+                    continue;
+                }
+                remaining -= meta.len();
+                if !self.load_path(&path) {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            if let Some(index) = self.tab_for_path(&path) {
+                let tab = self.tabs.get_mut(index);
+                tab.buffer.set_selection(position.caret, position.caret);
+                tab.scroll_px = position.y * zoom;
+                tab.scroll_x_px = position.x * zoom;
+                if !order.contains(&path) {
+                    order.push(path);
+                }
+            }
+        }
+        for (to, path) in order.iter().enumerate() {
+            if let Some(from) = self.tab_for_path(path) {
+                self.tabs.reorder(from, to);
+            }
+        }
+        if let Some(index) = active.as_deref().and_then(|path| self.tab_for_path(path)) {
+            self.activate_tab(index);
+        }
+        if let Some((path, fraction)) = split {
+            self.restore_split(&path, fraction);
+        }
+        self.reveal_active_tab();
+        self.clamp_scroll();
+        if skipped > 0 {
+            self.tabs.active.status_error = Some(format!("{skipped} previous tab(s) could not be restored (missing files or startup memory limit)."));
+        }
+    }
+
     pub(super) fn remember_position(&mut self) {
         if let Some(path) = self.tabs.active.path.clone() {
             let zoom = self.settings.font_size / DEFAULT_FONT_SIZE;
@@ -553,6 +624,24 @@ impl Editor {
         let mut session = self.session.borrow_mut();
         session.active.clone_from(&self.tabs.active.path);
         session.roots = self.workspace_roots();
+        session.sidebar_open = self.sidebar_open;
+        let zoom = self.settings.font_size / DEFAULT_FONT_SIZE;
+        session.tabs = (0..self.tabs.len())
+            .filter_map(|index| {
+                let tab = self.tabs.get(index);
+                let path = tab.path.clone()?;
+                Some((
+                    path,
+                    Position {
+                        caret: tab.buffer.selections().first().map_or(0, |sel| sel.head),
+                        x: tab.scroll_x_px / zoom,
+                        y: tab.scroll_px / zoom,
+                    },
+                ))
+            })
+            .take(crate::session::OPEN_TAB_LIMIT)
+            .collect();
+        session.split = self.split_session();
         if let Err(err) = session.write() {
             eprintln!("could not save session: {err}");
         }
@@ -603,6 +692,26 @@ fn recover_named_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reordering_preserves_active_document_and_dirty_buffers() {
+        let mut tabs = Tabs::new(Document::blank());
+        tabs.active.buffer.insert_str("first");
+        tabs.open(Document::blank(), false);
+        tabs.active.buffer.insert_str("second");
+        tabs.open(Document::blank(), false);
+        tabs.active.buffer.insert_str("third");
+        let active = tabs.active.id;
+        tabs.reorder(2, 0);
+        assert_eq!(tabs.index, 0);
+        assert_eq!(tabs.active.id, active);
+        assert_eq!(tabs.get(1).buffer.slice(0, 5), "first");
+        assert_eq!(tabs.get(2).buffer.slice(0, 6), "second");
+        tabs.reorder(2, 0);
+        assert_eq!(tabs.index, 1);
+        assert_eq!(tabs.active.id, active);
+        assert_eq!(tabs.active.buffer.slice(0, 5), "third");
+    }
 
     #[test]
     fn recovery_keeps_newer_disk_contents_and_persists_the_unsaved_copy() -> std::io::Result<()> {
