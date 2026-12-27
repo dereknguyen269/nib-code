@@ -831,7 +831,7 @@ mod tests {
         // as visible text.
         command.args([
             "-c",
-            "printf '\\033[?1049h\\033[?1007l\\033[?1000h\\033[?1006h'; stty raw -echo; cat -v",
+            "stty raw -echo; printf '\\033[?1049h\\033[?1007l\\033[?1000h\\033[?1006h'; cat -v",
         ]);
         let terminal =
             Terminal::spawn_command(directory.path(), 6, 40, command, Arc::new(|| {})).unwrap();

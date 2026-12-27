@@ -352,6 +352,29 @@ impl Buffer {
         (line, offset - self.rope.line_to_byte(line))
     }
 
+    /// User-facing Unicode scalar column, independent of UTF-8 byte width.
+    /// Keep the byte-based APIs for edits and protocol coordinates.
+    pub fn offset_to_text_column(&self, offset: usize) -> (usize, usize) {
+        let (line, _) = self.offset_to_line_col(offset);
+        let (start, end) = self.line_content_range(line).unwrap();
+        let offset = self.snap_down_char(offset.min(end));
+        (
+            line,
+            self.rope.byte_to_char(offset) - self.rope.byte_to_char(start),
+        )
+    }
+
+    pub fn text_column_to_offset(&self, line: usize, col: usize) -> usize {
+        let line = line.min(self.len_lines() - 1);
+        let (start, end) = self.line_content_range(line).unwrap();
+        let char_start = self.rope.byte_to_char(start);
+        let char_end = self.rope.byte_to_char(end);
+        self.snap_down_grapheme(
+            self.rope
+                .char_to_byte(char_start.saturating_add(col).min(char_end)),
+        )
+    }
+
     /// Column is a byte offset from the line start, clamped to the line's
     /// content (terminator excluded) and snapped down to a grapheme boundary.
     pub fn line_col_to_offset(&self, line: usize, col_bytes: usize) -> usize {

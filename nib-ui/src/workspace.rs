@@ -65,6 +65,39 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn reveal(&mut self, path: &Path, visible: usize) -> io::Result<bool> {
+        let Some(root) = self.root_for(path).map(Path::to_path_buf) else {
+            return Ok(false);
+        };
+        // Only open paths already inside a workspace. Expand ancestors in
+        // order, without traversing unrelated branches or following symlinks.
+        let mut ancestors: Vec<_> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| parent.starts_with(&root))
+            .collect();
+        ancestors.reverse();
+        for ancestor in ancestors {
+            let Some(index) = self.rows.iter().position(|row| row.path == ancestor) else {
+                return Ok(false);
+            };
+            if self.rows[index].directory && !self.rows[index].expanded {
+                self.toggle(index)?;
+            }
+        }
+        let Some(index) = self.rows.iter().position(|row| row.path == path) else {
+            return Ok(false);
+        };
+        let first = self.first_row();
+        if index < first {
+            self.scroll_rows = index as f32;
+        } else if index >= first + visible {
+            self.scroll_rows = index.saturating_add(1).saturating_sub(visible) as f32;
+        }
+        self.scroll(0.0, visible);
+        Ok(true)
+    }
+
     pub fn remove(&mut self, path: &Path) {
         if let Some(index) = self
             .rows
@@ -469,6 +502,30 @@ pub fn delete_entry(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_expands_only_ancestors_and_scrolls_to_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let deep = root.join("a/b");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        let file = deep.join("main.rs");
+        fs::write(&file, "").unwrap();
+        let mut tree = Workspace::open(root.clone()).unwrap();
+        assert!(tree.reveal(&file, 2).unwrap());
+        let index = tree.rows.iter().position(|row| row.path == file).unwrap();
+        assert!((tree.first_row()..tree.first_row() + 2).contains(&index));
+        assert!(
+            !tree
+                .rows
+                .iter()
+                .find(|r| r.path == root.join("other"))
+                .unwrap()
+                .expanded
+        );
+        assert!(!tree.reveal(&temp.path().join("outside"), 2).unwrap());
+    }
 
     #[test]
     fn workspace_scan_skips_generated_directories_but_keeps_source() -> io::Result<()> {

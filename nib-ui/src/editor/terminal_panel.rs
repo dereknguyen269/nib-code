@@ -90,6 +90,11 @@ impl TerminalPanel {
         self.current()?.session.as_ref()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn invalidate_font(&mut self) {
+        self.invalidate();
+    }
+
     fn invalidate(&mut self) {
         self.dirty = true;
         self.snapshot = None;

@@ -2,6 +2,8 @@ use super::*;
 
 pub(super) struct Split {
     secondary: u64,
+    fraction: f32,
+    pub(super) dragging: bool,
     key: Option<(u64, u64, u64, usize, f32, f32, Theme)>,
     cache: LineCache,
 }
@@ -17,7 +19,34 @@ impl Editor {
         self.split_index()?;
         let tree = self.tree_width();
         let width = self.renderer.width as f32 - tree;
-        (width >= 320.0 * self.scale()).then_some(tree + width * 0.5)
+        let minimum = self.minimum_pane_width() * self.scale();
+        if width < minimum * 2.0 {
+            return None;
+        }
+        Some(tree + (width * self.split.as_ref()?.fraction).clamp(minimum, width - minimum))
+    }
+
+    pub(super) fn split_session(&self) -> Option<(PathBuf, f32)> {
+        let index = self.split_index()?;
+        Some((
+            self.tabs.get(index).path.clone()?,
+            self.split.as_ref()?.fraction,
+        ))
+    }
+
+    pub(super) fn restore_split(&mut self, path: &Path, fraction: f32) {
+        if let Some(index) = self
+            .tab_for_path(path)
+            .filter(|index| *index != self.tabs.index)
+        {
+            self.split = Some(Split {
+                secondary: self.tabs.get(index).id,
+                fraction,
+                dragging: false,
+                key: None,
+                cache: LineCache::default(),
+            });
+        }
     }
 
     pub(super) fn toggle_split(&mut self) {
@@ -39,6 +68,8 @@ impl Editor {
         debug_assert_ne!(primary, secondary);
         self.split = Some(Split {
             secondary,
+            fraction: 0.5,
+            dragging: false,
             key: None,
             cache: LineCache::default(),
         });
@@ -75,7 +106,23 @@ impl Editor {
         }
     }
 
-    pub(super) fn scroll_split(&mut self, dy: f32) -> bool {
+    pub(super) fn over_split_divider(&self, pos: PhysicalPosition<f64>) -> bool {
+        self.split_x()
+            .is_some_and(|x| (pos.x as f32 - x).abs() <= 5.0 * self.scale())
+            && (self.editor_top()..self.editor_bottom()).contains(&(pos.y as f32))
+    }
+
+    pub(super) fn resize_split(&mut self, x: f32) {
+        let left = self.tree_width();
+        let width = self.renderer.width as f32 - left;
+        if let Some(split) = &mut self.split {
+            split.fraction = ((x - left) / width.max(1.0)).clamp(0.0, 1.0);
+        }
+        self.ensure_cursor_visible();
+        self.window.request_redraw();
+    }
+
+    pub(super) fn scroll_split(&mut self, dx: f32, dy: f32) -> bool {
         let Some(index) = self.split_index().filter(|_| self.split_x().is_some()) else {
             return false;
         };
@@ -84,6 +131,7 @@ impl Editor {
         let doc = self.tabs.get_mut(index);
         let max = (doc.buffer.len_lines() as f32 * line_h - height).max(0.0);
         doc.scroll_px = (doc.scroll_px - dy).clamp(0.0, max);
+        doc.scroll_x_px = (doc.scroll_x_px - dx).max(0.0);
         self.window.request_redraw();
         true
     }
@@ -153,7 +201,21 @@ impl Editor {
         let scale = self.scale();
         let doc = self.tabs.get(self.split_index().unwrap());
         rects.push(Rect::new(x, top, width, height, self.palette.canvas));
-        rects.push(Rect::new(x, top, scale, height, self.palette.border));
+        let divider = self.split.as_ref().is_some_and(|split| split.dragging)
+            || self
+                .cursor_pos
+                .is_some_and(|pos| self.over_split_divider(pos));
+        rects.push(Rect::new(
+            x,
+            top,
+            if divider { 2.0 * scale } else { scale },
+            height,
+            if divider {
+                self.palette.accent
+            } else {
+                self.palette.border
+            },
+        ));
         let header = Bounds::new(x + scale, top, width - scale, self.line_h_px());
         header.fill(rects, 0.0, self.palette.header);
         labels.push(
@@ -165,7 +227,7 @@ impl Editor {
             )
             .label(
                 format!(
-                    "{}{}  ·  Click to edit",
+                    "{}{}  ·  Click to swap panes",
                     doc.name(),
                     if doc.is_modified() { " •" } else { "" }
                 ),
@@ -176,6 +238,12 @@ impl Editor {
 }
 
 impl Split {
+    #[cfg(target_os = "macos")]
+    pub(super) fn invalidate_font(&mut self) {
+        self.key = None;
+        self.cache.clear();
+    }
+
     pub(super) fn areas(
         &self,
         doc: &Document,

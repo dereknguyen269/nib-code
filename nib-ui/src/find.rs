@@ -59,6 +59,7 @@ pub struct FindState {
     pub replace_mode: bool,
     pub focus: Field,
     pub(crate) select_all: bool,
+    pub(crate) cursor: crate::inline_input::InlineCursor,
     /// Matches in scan order: from the caret to the end, then wrapped
     /// back to the start. Index 0 is therefore the first match at/after the
     /// caret, which is what Enter/⌘G navigates to first.
@@ -98,6 +99,7 @@ impl FindState {
             replace_mode: false,
             focus: Field::Query,
             select_all: false,
+            cursor: Default::default(),
             matches: Vec::new(),
             total: 0,
             truncated: false,
@@ -449,7 +451,24 @@ impl FindState {
         }
     }
 
+    pub(crate) fn edit_key(&mut self, key: &winit::keyboard::Key, extend: bool) -> Option<bool> {
+        let text = match self.focus {
+            Field::Query => &mut self.query,
+            Field::Replace => &mut self.replacement,
+        };
+        self.cursor.key(text, &mut self.select_all, key, extend)
+    }
+
+    pub(crate) fn insert(&mut self, value: &str) {
+        let text = match self.focus {
+            Field::Query => &mut self.query,
+            Field::Replace => &mut self.replacement,
+        };
+        self.cursor.insert(text, &mut self.select_all, value);
+    }
+
     pub fn toggle_focus(&mut self) {
+        self.cursor.reset();
         if self.replace_mode {
             self.select_all = true;
             self.focus = match self.focus {
@@ -499,19 +518,29 @@ pub fn parse_goto(input: &str, buffer: &Buffer) -> Result<usize, String> {
     if col == 0 {
         return Err("columns are 1-based".to_string());
     }
-    let (line, col) = if line >= buffer.len_lines() {
-        let last = buffer.len_lines() - 1;
-        let (_, end) = buffer.line_content_range(last).unwrap_or((0, 0));
-        (last, end - buffer.line_start(last).unwrap_or(end))
-    } else {
-        (line, col - 1)
-    };
-    Ok(buffer.line_col_to_offset(line, col))
+    if line >= buffer.len_lines() {
+        return Ok(buffer.line_content_range(buffer.len_lines() - 1).unwrap().1);
+    }
+    Ok(buffer.text_column_to_offset(line, col - 1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goto_uses_unicode_columns_without_splitting_graphemes() {
+        let buffer = Buffer::from_text("éViệt👩‍💻\r\nngày");
+        let (line, col) = buffer.offset_to_text_column("éViệt".len());
+        assert_eq!((line, col), (0, 5));
+        assert_eq!(parse_goto("1:6", &buffer).unwrap(), "éViệt".len());
+        assert_eq!(parse_goto("1:7", &buffer).unwrap(), "éViệt".len());
+        assert_eq!(parse_goto("2:3", &buffer).unwrap(), "éViệt👩‍💻\r\nng".len());
+        assert_eq!(
+            parse_goto("2:18446744073709551615", &buffer).unwrap(),
+            buffer.len_bytes()
+        );
+    }
 
     #[test]
     fn long_line_search_runs_off_thread_and_caps_retained_matches() {

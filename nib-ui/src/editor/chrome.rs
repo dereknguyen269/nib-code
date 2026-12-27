@@ -335,7 +335,25 @@ impl Editor {
         let cache = self.chrome_cache.entry(LabelStyle::Normal).or_default();
         for slot in 0..count {
             let tab = self.tabs.get(self.first_tab + slot);
-            let name = fit_monospace(&tab.name(), ((max_width / s - 36.0) / 7.0) as usize);
+            let basename = tab.name();
+            let duplicate = (0..self.tabs.len()).any(|index| {
+                index != self.first_tab + slot && self.tabs.get(index).name() == basename
+            });
+            let display = if duplicate {
+                if let Some(parent) = tab
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                {
+                    format!("{basename} · {}", parent.to_string_lossy())
+                } else {
+                    format!("{basename} · {}", self.first_tab + slot + 1)
+                }
+            } else {
+                basename.into_owned()
+            };
+            let name = fit_monospace(&display, ((max_width / s - 36.0) / 7.0) as usize);
             let buffer = cache
                 .entry(name.clone())
                 .or_insert_with(|| Self::make_ui_buffer(fs, &name, s));
@@ -372,7 +390,7 @@ impl Editor {
             );
             if tab.is_modified() && !self.hovered(close) {
                 labels.push(close.label("●", p.dirty).centered());
-            } else if hovered {
+            } else if hovered || active {
                 labels.push(
                     close
                         .label(
@@ -416,7 +434,7 @@ impl Editor {
             .tabs
             .active
             .buffer
-            .offset_to_line_col(self.primary_head());
+            .offset_to_text_column(self.primary_head());
         let language = self
             .tabs
             .active
@@ -434,6 +452,18 @@ impl Editor {
         };
         // Place these right-to-left once the proportional text has been shaped.
         let row = Bounds::new(16.0 * s, y, w - 32.0 * s, STATUS_H * s);
+        if let Some(message) = &self.tabs.active.status_error {
+            let notice = Bounds::new(8.0 * s, y + 2.0 * s, w - 42.0 * s, (STATUS_H - 4.0) * s);
+            notice.fill(rects, 4.0 * s, p.panel);
+            labels.push(
+                notice
+                    .inset(6.0 * s, 0.0)
+                    .label(format!("Details ›  {message}"), p.warning),
+            );
+            let close = Bounds::new(w - 30.0 * s, y, 30.0 * s, STATUS_H * s);
+            labels.push(close.label("×", p.warning).centered());
+            return;
+        }
         labels.push(row.label(language, p.muted).styled(LabelStyle::Status));
         labels.push(row.label(encoding, p.muted).styled(LabelStyle::Status));
         let hover = menu_h == 0.0
@@ -454,8 +484,6 @@ impl Editor {
                 format!("Finding definition {}…", request.name)
             } else if let Some(hint) = self.find.pending_hint().filter(|_| self.find_open) {
                 hint.into()
-            } else if let Some(message) = &self.tabs.active.status_error {
-                message.clone()
             } else if self
                 .quick_open
                 .as_ref()
@@ -463,12 +491,22 @@ impl Editor {
             {
                 "↑ ↓ Select    Enter Run    Esc Close".into()
             } else if self.quick_open.as_ref().is_some_and(QuickOpen::limited) {
-                "Search limit reached; narrow the keyword. ↑ ↓ Select · Enter Jump".into()
+                "More matches; narrow the query · PgUp/PgDn".into()
             } else if self.quick_open.as_ref().is_some_and(|picker| {
                 matches!(picker.mode, SearchMode::Functions | SearchMode::Text)
             }) {
                 "↑ ↓ Select     Enter Jump     Esc Close".into()
-            } else if self.quick_open.is_some() || self.recent_picker.is_some() {
+            } else if let Some(picker) = &self.quick_open {
+                format!(
+                    "{} of {}  ·  PgUp/PgDn  ·  Enter Open",
+                    if picker.results.is_empty() {
+                        0
+                    } else {
+                        picker.selected + 1
+                    },
+                    picker.results.len()
+                )
+            } else if self.recent_picker.is_some() {
                 "↑ ↓ Select     Enter Open     Esc Close".into()
             } else if self.find_open {
                 if let Some(error) = &self.find.error {
@@ -487,6 +525,14 @@ impl Editor {
                 }
             } else if self.goto.is_some() {
                 "Enter Jump     Esc Close".into()
+            } else if self.split.is_some() && self.split_x().is_none() {
+                "Split paused · Widen window to restore".into()
+            } else if self.preview_requested() && self.editor_right() == w {
+                "Preview paused · Widen window to restore".into()
+            } else if self.terminal_open && self.terminal_height() == 0.0 {
+                "Terminal paused · Enlarge window to restore".into()
+            } else if self.toolbar_menu.is_some() {
+                "↑ ↓ / PgUp PgDn  ·  Enter Run".into()
             } else if self.tabs.active.buffer.selections().len() > 1 {
                 format!("{} selections", self.tabs.active.buffer.selections().len())
             } else if let Some((index, _)) = self
@@ -660,7 +706,10 @@ impl Editor {
                     .filter(|picker| !picker.paths.is_empty())
                     .map(|picker| picker.selected)
             })
-            .or_else(|| self.toolbar_menu.map(|_| self.toolbar_menu_row));
+            .or_else(|| {
+                self.toolbar_menu
+                    .map(|_| self.toolbar_menu_row - self.toolbar_page_start())
+            });
         let first_result = usize::from(self.quick_open.is_some());
         for row in first_result..self.menu_dimensions().1 {
             let bounds = Bounds::new(left, top + row as f32 * row_height, menu_w, row_height);

@@ -1664,6 +1664,7 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "tempfile",
+ "unicode-segmentation",
  "url",
  "vt100",
  "wgpu",

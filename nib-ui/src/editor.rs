@@ -183,8 +183,26 @@ struct RecentPicker {
     selected: usize,
 }
 
+fn minimum_pane_width(gutter: f32, font_size: f32) -> f32 {
+    (gutter + TEXT_PAD * 2.0 + SCROLLBAR_W + font_size * 0.6 * 12.0).max(320.0)
+}
+
+#[cfg(test)]
+mod responsive_tests {
+    use super::*;
+    #[test]
+    fn pane_width_reserves_code_after_large_line_number_gutter() {
+        for font in [14.0, 32.0] {
+            let gutter = 9.0 * font * 0.6;
+            let width = minimum_pane_width(gutter, font);
+            assert!(width - gutter - TEXT_PAD * 2.0 - SCROLLBAR_W >= 12.0 * font * 0.6 - 0.001);
+            assert!(width * 2.0 > 480.0);
+        }
+    }
+}
 fn fit_monospace(text: &str, columns: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
+    use unicode_segmentation::UnicodeSegmentation;
+    let chars: Vec<&str> = text.graphemes(true).collect();
     if chars.len() <= columns {
         return text.to_string();
     }
@@ -195,8 +213,8 @@ fn fit_monospace(text: &str, columns: usize) -> String {
     let head = columns - 1 - tail;
     format!(
         "{}…{}",
-        chars[..head].iter().collect::<String>(),
-        chars[chars.len() - tail..].iter().collect::<String>()
+        chars[..head].concat(),
+        chars[chars.len() - tail..].concat()
     )
 }
 
@@ -218,6 +236,7 @@ struct Editor {
     palette: Palette,
     sidebar_drag: Option<f32>,
     tree_menu: Option<TreeMenu>,
+    tree_focus: Option<PathBuf>,
     tree_rename: Option<file_tree::TreeRename>,
     tree_rename_buffer: Option<(String, f32, f32, CbBuffer)>,
     quick_open: Option<QuickOpen>,
@@ -301,9 +320,17 @@ impl Editor {
         });
         let renderer = pollster::block_on(Renderer::new_gpu(window.clone()));
         mark("nib:gpu_ready");
-        let settings = Settings::load();
+        let mut settings = Settings::load();
+        if settings.follow_system_theme {
+            settings.theme = window
+                .theme()
+                .map(from_window_theme)
+                .unwrap_or(settings.theme);
+            window.set_theme(None);
+        } else {
+            window.set_theme(Some(window_theme(settings.theme)));
+        }
         let palette = Palette::new(settings.theme);
-        window.set_theme(Some(window_theme(settings.theme)));
         let mut ed = Self {
             tabs: Tabs::new(Document::blank()),
             first_tab: 0,
@@ -322,6 +349,7 @@ impl Editor {
             palette,
             sidebar_drag: None,
             tree_menu: None,
+            tree_focus: None,
             tree_rename: None,
             tree_rename_buffer: None,
             quick_open: None,
@@ -411,6 +439,7 @@ impl Editor {
         // Stage 2: fonts + text atlas.
         ed.sidebar = SidebarSettings::load();
         ed.renderer.init_text();
+        ed.renderer.apply_monospace_family(ed.settings.font_family);
         mark("nib:fonts_ready");
         if let Some(load) = initial_load {
             match load.join() {
@@ -568,7 +597,7 @@ impl Editor {
 
     fn editor_right(&self) -> f32 {
         #[cfg(target_os = "macos")]
-        if self.markdown_preview.is_some() {
+        if self.markdown_visible() {
             return self.markdown_split_x() - 4.0 * self.scale();
         }
         self.split_x().unwrap_or(self.renderer.width as f32)
@@ -587,7 +616,7 @@ impl Editor {
     }
 
     fn tree_width(&self) -> f32 {
-        if self.sidebar_open {
+        if self.sidebar_open && self.max_tree_width() >= 96.0 * self.scale() {
             (self.sidebar.width * self.scale())
                 .min(self.max_tree_width())
                 .floor()
@@ -596,16 +625,35 @@ impl Editor {
         }
     }
 
+    fn minimum_pane_width(&self) -> f32 {
+        // Reserve 12 visible code columns even with a large font and line count.
+        minimum_pane_width(self.gutter_width() / self.scale(), self.settings.font_size)
+    }
+
     fn max_tree_width(&self) -> f32 {
-        // Let the tree grow with the window while retaining usable editor space.
-        let minimum = 320.0;
-        #[cfg(target_os = "macos")]
-        let minimum = if self.markdown_preview.is_some() {
-            640.0
+        let minimum = self.minimum_pane_width();
+        let width = self.renderer.width as f32 / self.scale();
+        // Retain a useful sidebar; make narrow splits suspend instead of
+        // consuming the entire window. The preferred sidebar width survives.
+        let reserve = if (self.split.is_some() || self.preview_requested())
+            && width >= minimum * 2.0 + 120.0
+        {
+            minimum * 2.0
         } else {
             minimum
         };
-        (self.renderer.width as f32 - minimum * self.scale()).max(0.0)
+        ((width - reserve).max(0.0) * self.scale()).floor()
+    }
+
+    fn preview_requested(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.markdown_preview.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
     fn tree_row_h(&self) -> f32 {
         (TREE_ROW_H + self.sidebar.font_size - DEFAULT_TREE_FONT_SIZE) * self.scale()
@@ -614,7 +662,7 @@ impl Editor {
         self.tab_bottom() + 4.0 * self.scale()
     }
     fn tree_visible_rows(&self) -> usize {
-        let height = self.renderer.height as f32 - STATUS_H * self.scale() - self.tree_top();
+        let height = self.search_top() - self.tree_top();
         (height / self.tree_row_h()).floor().max(1.0) as usize
     }
     fn tree_icon_x(&self, depth: usize) -> f32 {
@@ -1015,6 +1063,7 @@ impl Editor {
                     {
                         self.refresh_tree(None);
                     }
+                    self.reveal_active_file();
                     self.refresh_git_gutter();
                     mark("nib:saved");
                 }
@@ -1155,15 +1204,27 @@ impl Editor {
         } else if let Some(picker) = &self.recent_picker {
             (620.0, picker.paths.len().max(1))
         } else if let Some(menu) = self.toolbar_menu {
-            (MENU_WIDTH, menu.actions().len())
+            (
+                MENU_WIDTH,
+                menu.actions().len().min(self.toolbar_page_size()),
+            )
         } else {
             (0.0, 0)
         }
     }
 
+    fn toolbar_page_size(&self) -> usize {
+        let available = self.renderer.height as f32 / self.scale() - TOP_H - STATUS_H - 4.0;
+        (available / MENU_ROW_H).floor().max(1.0) as usize
+    }
+
+    fn toolbar_page_start(&self) -> usize {
+        self.toolbar_menu_row / self.toolbar_page_size() * self.toolbar_page_size()
+    }
+
     fn menu_row_height(&self, rows: usize) -> f32 {
         let s = self.scale();
-        let available = self.renderer.height as f32 - (TOP_H + 4.0) * s;
+        let available = self.renderer.height as f32 - (TOP_H + STATUS_H + 4.0) * s;
         (MENU_ROW_H * s).min(available / rows.max(1) as f32)
     }
 
@@ -1183,6 +1244,26 @@ impl Editor {
         self.choose_path(path);
     }
 
+    fn show_open_tabs(&mut self) {
+        self.close_menus();
+        self.preedit.clear();
+        let labels = (0..self.tabs.len()).map(|index| {
+            let tab = self.tabs.get(index);
+            format!(
+                "{}  {}  ·  {}",
+                if tab.is_modified() { "●" } else { " " },
+                tab.name(),
+                tab.path.as_deref().map_or_else(
+                    || format!("Untitled {}", index + 1),
+                    |p| p.display().to_string()
+                )
+            )
+        });
+        self.quick_open = Some(QuickOpen::tabs(labels));
+        self.menu_cache.clear();
+        self.window.request_redraw();
+    }
+
     fn choose_quick(&mut self, index: usize) {
         let Some(result) = self
             .quick_open
@@ -1192,7 +1273,20 @@ impl Editor {
         else {
             return;
         };
+        let tabs = self
+            .quick_open
+            .as_ref()
+            .is_some_and(|picker| picker.is_tabs());
         self.quick_open = None;
+        self.preedit.clear();
+        if tabs {
+            if let Some(index) = result.item {
+                self.activate_tab(index);
+            }
+            self.menu_cache.clear();
+            self.window.request_redraw();
+            return;
+        }
         if let Some(item) = result.item {
             self.menu_cache.clear();
             return self.choose_code_item(item);
@@ -1251,6 +1345,8 @@ impl Editor {
     fn toggle_sidebar(&mut self) {
         self.close_menus();
         self.sidebar_open = !self.sidebar_open;
+        self.tree_focus = None;
+        self.save_session();
         self.reveal_active_tab();
         self.ensure_cursor_visible();
         self.window.request_redraw();
@@ -1287,6 +1383,46 @@ impl Editor {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    fn apply_font_family(&mut self, family: crate::settings::FontFamily) {
+        if self.settings.font_family == family {
+            return;
+        }
+        self.settings.font_family = family;
+        if !self.renderer.apply_monospace_family(family) {
+            self.tabs.active.status_error = Some(format!(
+                "{} is unavailable; using JetBrains Mono.",
+                family.name()
+            ));
+        }
+        self.cache.clear();
+        self.preedit_cache = None;
+        self.terminal.invalidate_font();
+        if let Some(split) = &mut self.split {
+            split.invalidate_font();
+        }
+        self.ensure_cursor_visible();
+        self.window.request_redraw();
+    }
+
+    fn apply_theme_preference(&mut self, settings: Settings) {
+        self.settings.follow_system_theme = settings.follow_system_theme;
+        self.window.set_theme(if settings.follow_system_theme {
+            None
+        } else {
+            Some(window_theme(settings.theme))
+        });
+        let theme = if settings.follow_system_theme {
+            self.window
+                .theme()
+                .map(from_window_theme)
+                .unwrap_or(settings.theme)
+        } else {
+            settings.theme
+        };
+        self.apply_theme(theme);
+    }
+
     fn apply_theme(&mut self, theme: Theme) {
         if self.settings.theme == theme {
             return;
@@ -1297,7 +1433,9 @@ impl Editor {
         self.menu_cache.clear();
         #[cfg(target_os = "macos")]
         self.schedule_markdown_preview();
-        self.window.set_theme(Some(window_theme(theme)));
+        if !self.settings.follow_system_theme {
+            self.window.set_theme(Some(window_theme(theme)));
+        }
         self.window.request_redraw();
     }
 
@@ -1335,7 +1473,7 @@ impl Editor {
                 } else if self.recent_picker.is_some() {
                     self.choose_recent(index);
                 } else {
-                    self.choose_toolbar_action(index);
+                    self.choose_toolbar_action(self.toolbar_page_start() + index);
                 }
             } else {
                 self.close_menus();
@@ -1387,6 +1525,7 @@ impl Editor {
             return true;
         }
         if self.in_code_view(pos) {
+            self.tree_focus = None;
             self.find_focused = false;
             self.find_return = None;
             if self.goto.take().is_some() {
@@ -1405,6 +1544,20 @@ impl Editor {
         if y >= self.editor_bottom() {
             let status_top = self.renderer.height as f32 - STATUS_H * s;
             if y >= status_top {
+                if let Some(message) = self.tabs.active.status_error.clone() {
+                    if x >= w - 30.0 * s {
+                        self.tabs.active.status_error = None;
+                    } else {
+                        rfd::MessageDialog::new()
+                            .set_parent(&*self.window)
+                            .set_title("Nib — Details")
+                            .set_description(message)
+                            .set_level(rfd::MessageLevel::Info)
+                            .show();
+                    }
+                    self.window.request_redraw();
+                    return true;
+                }
                 if self.goto.is_none() && self.status_position.contains(&x) {
                     self.open_goto();
                 }
@@ -1417,6 +1570,7 @@ impl Editor {
     }
 
     fn close_menus(&mut self) {
+        self.preedit.clear();
         self.tree_menu = None;
         self.toolbar_menu = None;
         self.recent_picker = None;
@@ -1540,6 +1694,7 @@ impl Editor {
 
     fn reset_document_ui(&mut self) {
         self.terminal.focused = false;
+        self.tree_focus = None;
         self.update_syntax();
         self.refresh_git_gutter();
         self.find_open = false;
@@ -1558,6 +1713,7 @@ impl Editor {
         self.blink_on = true;
         self.last_blink = Instant::now();
         self.reveal_active_tab();
+        self.reveal_active_file();
         self.clamp_scroll();
         self.refresh_title();
         self.window.request_redraw();
@@ -1588,6 +1744,38 @@ impl Editor {
         self.save_session();
     }
 
+    fn move_active_tab(&mut self, right: bool) {
+        let index = self.tabs.index;
+        let to = if right {
+            (index + 1).min(self.tabs.len() - 1)
+        } else {
+            index.saturating_sub(1)
+        };
+        self.tabs.reorder(index, to);
+        self.reveal_active_tab();
+        self.save_session();
+        self.window.request_redraw();
+    }
+
+    fn close_other_tabs(&mut self) {
+        let keep = self.tabs.active.id;
+        let mut index = self.tabs.len();
+        while index > 0 {
+            index -= 1;
+            if self.tabs.get(index).id == keep {
+                continue;
+            }
+            let before = self.tabs.len();
+            self.close_tab(index);
+            if self.tabs.len() == before {
+                break;
+            } // Cancel or failed save.
+        }
+        if let Some(index) = (0..self.tabs.len()).find(|&i| self.tabs.get(i).id == keep) {
+            self.activate_tab(index);
+        }
+    }
+
     fn close_tab(&mut self, index: usize) {
         self.cancel_definition();
         if index != self.tabs.index && !self.tabs.get(index).is_modified() {
@@ -1595,6 +1783,7 @@ impl Editor {
             self.tabs.remove(index);
             self.drop_invalid_split();
             self.reveal_active_tab();
+            self.save_session();
             self.window.request_redraw();
             return;
         }
@@ -1702,6 +1891,7 @@ impl Editor {
             return true;
         };
         if let Some(row) = tree.rows.get(index) {
+            self.tree_focus = Some(row.path.clone());
             if row.directory {
                 if let Err(err) = tree.toggle(index) {
                     self.tabs.active.status_error = Some(format!("could not expand folder: {err}"));
@@ -1741,6 +1931,7 @@ impl Editor {
         }
         self.find.replace_mode = replace_mode && !self.tabs.active.read_only;
         self.find.focus = Field::Query;
+        self.find.cursor.reset();
         self.find.select_all = true;
         // Seed Find from a single-line document selection on first entry.
         if !self.find_open {
@@ -1768,6 +1959,7 @@ impl Editor {
         }
         self.find_open = false;
         self.find_focused = false;
+        self.preedit.clear();
         self.find.cancel_request();
         if let Some((version, sels)) = self.find_return.take() {
             if version == self.tabs.active.buffer.version() {
@@ -1831,17 +2023,22 @@ impl Editor {
                 return self.find_advance(!shift);
             }
             Key::Named(NamedKey::Tab) => {
+                self.preedit.clear();
                 self.find.toggle_focus();
                 self.window.request_redraw();
                 return;
             }
-            Key::Named(NamedKey::Backspace) => {
-                if std::mem::take(&mut self.find.select_all) {
-                    self.find.field_mut().clear();
-                } else {
-                    self.find.field_mut().pop();
-                }
-                if self.find.focus == Field::Query {
+            Key::Named(
+                NamedKey::Backspace
+                | NamedKey::Delete
+                | NamedKey::ArrowLeft
+                | NamedKey::ArrowRight
+                | NamedKey::Home
+                | NamedKey::End,
+            ) => {
+                if self.find.edit_key(&ev.logical_key, shift) == Some(true)
+                    && self.find.focus == Field::Query
+                {
                     self.refresh_find_after_edit();
                 }
                 self.window.request_redraw();
@@ -1858,6 +2055,7 @@ impl Editor {
                         // Re-focus the query field (Sublime behavior) rather
                         // than closing the bar.
                         self.find.focus = Field::Query;
+                        self.find.cursor.reset();
                         self.find.select_all = true;
                         self.window.request_redraw();
                         return;
@@ -1867,16 +2065,18 @@ impl Editor {
                         self.window.request_redraw();
                         return;
                     }
-                    "c" | "C" | "x" | "X" if self.find.select_all => {
-                        let text = self.find.field_mut().clone();
+                    "v" | "V" => return self.paste(),
+                    "c" | "C" | "x" | "X" => {
+                        let value = self.find.field_mut().clone();
+                        let text = value[self.find.cursor.selection(&value, self.find.select_all)]
+                            .to_owned();
                         if !text.is_empty() {
                             match self
                                 .clipboard()
                                 .and_then(|clipboard| clipboard.set_text(text))
                             {
                                 Ok(()) if s.eq_ignore_ascii_case("x") => {
-                                    self.find.select_all = false;
-                                    self.find.field_mut().clear();
+                                    self.find.insert("");
                                     if self.find.focus == Field::Query {
                                         self.refresh_find_after_edit();
                                     }
@@ -1894,8 +2094,10 @@ impl Editor {
             }
             return; // swallow other shortcuts while the bar owns the keyboard
         }
-        if let Some(text) = ev.text.as_deref() {
-            self.insert_find_text(text);
+        if self.preedit.is_empty() {
+            if let Some(text) = ev.text.as_deref() {
+                self.insert_find_text(text);
+            }
         }
     }
 
@@ -1904,10 +2106,7 @@ impl Editor {
         if line.is_empty() {
             return;
         }
-        if std::mem::take(&mut self.find.select_all) {
-            self.find.field_mut().clear();
-        }
-        self.find.field_mut().push_str(line);
+        self.find.insert(line);
         if self.find.focus == Field::Query {
             self.refresh_find_after_edit();
         }
@@ -2388,6 +2587,9 @@ impl Editor {
                 }
                 self.window.request_redraw();
             }
+            WindowEvent::ThemeChanged(theme) if self.settings.follow_system_theme => {
+                self.apply_theme(from_window_theme(theme));
+            }
             WindowEvent::Focused(true) => {
                 self.blink_on = true;
                 self.last_blink = Instant::now();
@@ -2404,6 +2606,9 @@ impl Editor {
             WindowEvent::Focused(false) => {
                 self.blink_on = false;
                 self.force_commit_tree_rename();
+                if let Some(split) = &mut self.split {
+                    split.dragging = false;
+                }
                 self.terminal.drag = None;
                 self.terminal.finish_selection();
                 #[cfg(target_os = "macos")]
@@ -2464,12 +2669,18 @@ impl Editor {
                     self.resize_markdown_preview(position.x as f32, offset);
                     return;
                 }
+                if self.split.as_ref().is_some_and(|split| split.dragging) {
+                    self.resize_split(position.x as f32);
+                    return;
+                }
                 self.move_tree_menu_pointer(position);
                 let has_menu = self.menu_size().1 > 0.0 || self.tree_menu.is_some();
                 let over_divider = !has_menu
                     && !self.mouse_down
                     && self.scrollbar_drag.is_none()
-                    && (self.over_sidebar_divider(position) || self.over_preview_divider(position));
+                    && (self.over_sidebar_divider(position)
+                        || self.over_preview_divider(position)
+                        || self.over_split_divider(position));
                 let over_terminal_divider = !has_menu && self.over_terminal_divider(position);
                 let over_location = !has_menu
                     && position.y as f32 >= self.renderer.height as f32 - STATUS_H * self.scale()
@@ -2591,6 +2802,12 @@ impl Editor {
                             self.window.request_redraw();
                             return;
                         }
+                        if self.menu_size().1 == 0.0 && self.over_split_divider(pos) {
+                            self.split.as_mut().unwrap().dragging = true;
+                            self.window.set_cursor(CursorIcon::EwResize);
+                            self.window.request_redraw();
+                            return;
+                        }
                         #[cfg(target_os = "macos")]
                         if self.menu_size().1 == 0.0 {
                             if self.over_markdown_divider(pos) {
@@ -2644,6 +2861,9 @@ impl Editor {
                 }
                 ElementState::Released => {
                     self.end_tree_rename_drag();
+                    if let Some(split) = &mut self.split {
+                        split.dragging = false;
+                    }
                     self.terminal.drag = None;
                     self.terminal.finish_selection();
                     #[cfg(target_os = "macos")]
@@ -2670,6 +2890,25 @@ impl Editor {
                 }
             },
             WindowEvent::MouseWheel { delta, .. } => {
+                let direction = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                if self.menu_size().1 > 0.0 && direction != 0.0 {
+                    if let Some(picker) = &mut self.quick_open {
+                        picker.page(direction < 0.0);
+                    } else if let Some(menu) = self.toolbar_menu {
+                        let size = self.toolbar_page_size();
+                        self.toolbar_menu_row = if direction < 0.0 {
+                            (self.toolbar_menu_row + size).min(menu.actions().len() - 1)
+                        } else {
+                            self.toolbar_menu_row.saturating_sub(size)
+                        };
+                    }
+                    self.menu_cache.clear();
+                    self.window.request_redraw();
+                    return;
+                }
                 if self.menu_size().1 > 0.0
                     || self.tree_menu.is_some()
                     || self.sidebar_drag.is_some()
@@ -2686,7 +2925,7 @@ impl Editor {
                     self.split_x().is_some_and(|split| pos.x as f32 >= split)
                         && pos.y as f32 >= self.editor_top()
                         && (pos.y as f32) < self.editor_bottom()
-                }) && self.scroll_split(dy)
+                }) && self.scroll_split(dx, dy)
                 {
                     return;
                 }
@@ -2750,6 +2989,7 @@ impl Editor {
             WindowEvent::Ime(ime) => match ime {
                 Ime::Commit(s) => {
                     mark("nib:ime_commit");
+                    self.preedit.clear();
                     if self.tree_rename.is_some() {
                         self.preedit.clear();
                         self.insert_tree_rename_text(&s);
@@ -2785,21 +3025,43 @@ impl Editor {
                 }
                 Ime::Preedit(s, _) => {
                     if self.tree_rename.is_some() {
-                        return; // commit-only, like the find bar
+                        self.preedit = s;
+                        self.window.request_redraw();
+                        return;
                     }
                     if self.terminal_active() {
                         self.preedit = s;
                         self.window.request_redraw();
                         return;
                     }
-                    if self.find_focused
-                        || self.goto.is_some()
+                    if self.find_focused || self.quick_open.is_some() {
+                        let (x, y) = if self.quick_open.is_some() {
+                            (
+                                self.menu_left(self.menu_size().0) + 32.0 * self.scale(),
+                                TOP_H * self.scale(),
+                            )
+                        } else {
+                            (
+                                self.tree_width()
+                                    .min(self.renderer.width as f32 - 100.0 * self.scale()),
+                                self.search_top(),
+                            )
+                        };
+                        self.window.set_ime_cursor_area(
+                            PhysicalPosition::new(x as i32, y as i32),
+                            winit::dpi::PhysicalSize::new(100u32, (28.0 * self.scale()) as u32),
+                        );
+                        self.preedit = s;
+                        self.menu_cache.clear();
+                        self.window.request_redraw();
+                        return;
+                    }
+                    if self.goto.is_some()
                         || self.recent_picker.is_some()
-                        || self.quick_open.is_some()
                         || self.toolbar_menu.is_some()
                         || self.tabs.active.read_only
                     {
-                        return; // no preedit rendering in the bars yet
+                        return;
                     }
                     if s != self.preedit {
                         mark("nib:ime_preedit");
@@ -2810,6 +3072,8 @@ impl Editor {
                 Ime::Enabled => mark("nib:ime_enabled"),
                 Ime::Disabled => {
                     self.preedit.clear();
+                    self.menu_cache.clear();
+                    self.window.request_redraw();
                     mark("nib:ime_disabled");
                 }
             },
@@ -2857,6 +3121,17 @@ impl Editor {
             return;
         }
         let cmd = self.modifiers_super || self.modifiers_control;
+        if !cmd
+            && self.tree_menu.is_none()
+            && self.quick_open.is_none()
+            && self.toolbar_menu.is_none()
+            && self.recent_picker.is_none()
+            && !self.find_focused
+            && self.goto.is_none()
+            && self.handle_explorer_key(&ev.logical_key)
+        {
+            return;
+        }
         if self.tree_menu.is_some() {
             let window_command = cmd
                 && !self.modifiers_alt
@@ -2946,12 +3221,37 @@ impl Editor {
         if self.handle_project_search_key(&ev) {
             return;
         }
+        if cmd
+            && self.quick_open.is_some()
+            && matches!(&ev.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("c") || key.eq_ignore_ascii_case("x"))
+        {
+            let picker = self.quick_open.as_ref().unwrap();
+            let selection = picker.cursor.selection(&picker.query, picker.select_all);
+            let value = picker.query[selection].to_owned();
+            if !value.is_empty() {
+                match self.clipboard().and_then(|cb| cb.set_text(value)) {
+                    Ok(()) if matches!(&ev.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("x")) =>
+                    {
+                        let picker = self.quick_open.as_mut().unwrap();
+                        picker
+                            .cursor
+                            .insert(&mut picker.query, &mut picker.select_all, "");
+                        picker.filter();
+                        self.menu_cache.clear();
+                    }
+                    Ok(()) => {}
+                    Err(error) => self.clipboard_error(error),
+                }
+                self.window.request_redraw();
+            }
+            return;
+        }
         if let Some(picker) = &mut self.quick_open {
-            let previous_start = picker.visible_start();
             let mut query_changed = false;
             match ev.logical_key {
                 Key::Named(NamedKey::Escape) => {
                     self.quick_open = None;
+                    self.preedit.clear();
                     self.menu_cache.clear();
                     self.window.request_redraw();
                     return;
@@ -2963,17 +3263,36 @@ impl Editor {
                     picker.selected =
                         (picker.selected + 1).min(picker.results.len().saturating_sub(1))
                 }
+                Key::Named(NamedKey::PageUp) => picker.page(false),
+                Key::Named(NamedKey::PageDown) => picker.page(true),
                 Key::Named(NamedKey::Enter) => {
                     let index = picker.selected;
                     return self.choose_quick(index);
                 }
-                Key::Named(NamedKey::Backspace) => {
-                    query_changed = picker.query.pop().is_some();
+                Key::Named(
+                    NamedKey::Backspace
+                    | NamedKey::Delete
+                    | NamedKey::ArrowLeft
+                    | NamedKey::ArrowRight
+                    | NamedKey::Home
+                    | NamedKey::End,
+                ) => {
+                    query_changed = picker
+                        .cursor
+                        .key(
+                            &mut picker.query,
+                            &mut picker.select_all,
+                            &ev.logical_key,
+                            self.modifiers_shift,
+                        )
+                        .unwrap_or(false);
                 }
-                _ if !cmd => {
+                Key::Character(ref key) if cmd && key.eq_ignore_ascii_case("a") => {
+                    picker.select_all = true;
+                }
+                _ if !cmd && self.preedit.is_empty() => {
                     if let Some(text) = ev.text.filter(|text| !text.chars().any(char::is_control)) {
-                        picker.query.push_str(&text);
-                        query_changed = true;
+                        picker.insert_text(&text);
                     }
                 }
                 _ => {}
@@ -2981,9 +3300,7 @@ impl Editor {
             if query_changed {
                 picker.filter();
             }
-            if query_changed || previous_start != picker.visible_start() {
-                self.menu_cache.clear();
-            }
+            self.menu_cache.clear();
             self.window.request_redraw();
             return;
         }
@@ -3011,6 +3328,7 @@ impl Editor {
                 self.toolbar_menu = None;
                 self.window.request_redraw();
             } else {
+                let old_page = self.toolbar_page_start();
                 match ev.logical_key {
                     Key::Named(NamedKey::ArrowUp) => {
                         self.toolbar_menu_row = self.toolbar_menu_row.saturating_sub(1);
@@ -3019,10 +3337,22 @@ impl Editor {
                         self.toolbar_menu_row =
                             (self.toolbar_menu_row + 1).min(menu.actions().len() - 1);
                     }
+                    Key::Named(NamedKey::PageUp) => {
+                        self.toolbar_menu_row = self
+                            .toolbar_menu_row
+                            .saturating_sub(self.toolbar_page_size());
+                    }
+                    Key::Named(NamedKey::PageDown) => {
+                        self.toolbar_menu_row = (self.toolbar_menu_row + self.toolbar_page_size())
+                            .min(menu.actions().len() - 1);
+                    }
                     Key::Named(NamedKey::Enter) => {
                         return self.choose_toolbar_action(self.toolbar_menu_row)
                     }
                     _ => {}
+                }
+                if old_page != self.toolbar_page_start() {
+                    self.menu_cache.clear();
                 }
                 self.window.request_redraw();
             }
@@ -3426,6 +3756,14 @@ impl ApplicationHandler<Wake> for App {
         let explicit = self.initial_path.take().or_else(|| queued.next());
         let session = self.session.borrow();
         let restore_untitled = explicit.is_none() && session.active.is_none();
+        let restore_tabs = explicit.is_none().then(|| {
+            (
+                session.tabs.clone(),
+                session.active.clone(),
+                session.sidebar_open,
+                session.split.clone(),
+            )
+        });
         let (file, folders) = match explicit {
             Some(folder) if folder.is_dir() => (None, vec![folder]),
             file => (
@@ -3441,6 +3779,9 @@ impl ApplicationHandler<Wake> for App {
                 crate::macos_update::install();
                 if restore_untitled {
                     editor.offer_untitled_recovery();
+                }
+                if let Some((tabs, active, sidebar, split)) = restore_tabs {
+                    editor.restore_named_tabs(tabs, active, sidebar, split);
                 }
                 editor.restore_drafts();
                 for path in queued {
@@ -3498,7 +3839,8 @@ impl ApplicationHandler<Wake> for App {
                     }
                     for editor in &mut self.editors {
                         editor.apply_editor_font_size(settings.font_size);
-                        editor.apply_theme(settings.theme);
+                        editor.apply_font_family(settings.font_family);
+                        editor.apply_theme_preference(settings);
                     }
                 }
             }
@@ -3506,6 +3848,7 @@ impl ApplicationHandler<Wake> for App {
                 if let Some(editor) = self.editor(id) {
                     let mut settings = Settings::load();
                     settings.theme = theme;
+                    settings.follow_system_theme = false;
                     if let Err(err) = settings.save() {
                         editor.tabs.active.status_error =
                             Some(format!("Could not save theme: {err}"));
@@ -3513,7 +3856,7 @@ impl ApplicationHandler<Wake> for App {
                         return;
                     }
                     for editor in &mut self.editors {
-                        editor.apply_theme(theme);
+                        editor.apply_theme_preference(settings);
                     }
                 }
             }
@@ -3663,6 +4006,13 @@ impl ApplicationHandler<Wake> for App {
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
+    }
+}
+
+fn from_window_theme(theme: winit::window::Theme) -> Theme {
+    match theme {
+        winit::window::Theme::Light => Theme::Light,
+        winit::window::Theme::Dark => Theme::Dark,
     }
 }
 

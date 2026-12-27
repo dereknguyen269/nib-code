@@ -11,6 +11,7 @@ use std::sync::{
 };
 
 const RESULT_LIMIT: usize = 8;
+const RANKED_LIMIT: usize = 256;
 const TEXT_MATCH_LIMIT: usize = 1000;
 const TEXT_BYTE_LIMIT: usize = 128 * 1024 * 1024;
 
@@ -84,16 +85,22 @@ impl FileIndex {
 pub struct QuickOpen {
     pub mode: Mode,
     pub query: String,
+    pub(crate) cursor: crate::inline_input::InlineCursor,
+    pub(crate) select_all: bool,
     pub selected: usize,
     pub results: Vec<SearchResult>,
     pending: Option<Receiver<(Arc<Vec<Entry>>, bool)>>,
     entries: Arc<Vec<Entry>>,
     commands: Vec<Entry>,
     limited: bool,
+    rank_limited: bool,
+    tabs: bool,
     text_search: Option<TextSearch>,
     pub regex: bool,
     pub case_sensitive: bool,
     pub replacement_input: Option<String>,
+    pub(crate) replace_cursor: crate::inline_input::InlineCursor,
+    pub(crate) replace_select_all: bool,
     pub previewing: bool,
     pub search_error: bool,
 }
@@ -258,16 +265,22 @@ impl QuickOpen {
         let mut picker = Self {
             mode,
             query: String::new(),
+            cursor: Default::default(),
+            select_all: false,
             selected: 0,
             results: Vec::new(),
             pending,
             entries: Arc::new(entries),
             commands: Vec::new(),
             limited: false,
+            rank_limited: false,
+            tabs: false,
             text_search: None,
             regex: false,
             case_sensitive: false,
             replacement_input: None,
+            replace_cursor: Default::default(),
+            replace_select_all: false,
             previewing: false,
             search_error: false,
         };
@@ -297,6 +310,16 @@ impl QuickOpen {
                 .collect(),
             None,
         )
+    }
+
+    pub fn tabs(labels: impl IntoIterator<Item = String>) -> Self {
+        let mut picker = Self::items(labels);
+        picker.tabs = true;
+        picker
+    }
+
+    pub fn is_tabs(&self) -> bool {
+        self.tabs
     }
 
     pub fn commands(commands: impl Iterator<Item = Command>) -> Self {
@@ -404,15 +427,26 @@ impl QuickOpen {
             return;
         }
         if let Some(input) = &mut self.replacement_input {
-            input.extend(
-                text.chars()
-                    .take_while(|ch| !ch.is_control())
-                    .take(256usize.saturating_sub(input.chars().count())),
-            );
+            let value: String = text
+                .chars()
+                .take_while(|ch| !ch.is_control())
+                .take(256)
+                .collect();
+            let selected = self
+                .replace_cursor
+                .selection(input, self.replace_select_all)
+                .len();
+            if input.len().saturating_sub(selected) + value.len() <= 1024 {
+                self.replace_cursor
+                    .insert(input, &mut self.replace_select_all, &value);
+            }
         } else {
-            self.query
-                .extend(text.chars().take_while(|ch| !ch.is_control()));
-            self.filter();
+            let value: String = text.chars().take_while(|ch| !ch.is_control()).collect();
+            if !value.is_empty() {
+                self.cursor
+                    .insert(&mut self.query, &mut self.select_all, &value);
+                self.filter();
+            }
         }
     }
 
@@ -423,7 +457,15 @@ impl QuickOpen {
     }
 
     pub fn limited(&self) -> bool {
-        self.limited
+        self.limited || self.rank_limited
+    }
+
+    pub fn page(&mut self, forward: bool) {
+        self.selected = if forward {
+            (self.selected + RESULT_LIMIT).min(self.results.len().saturating_sub(1))
+        } else {
+            self.selected.saturating_sub(RESULT_LIMIT)
+        };
     }
 
     pub fn filter(&mut self) {
@@ -452,22 +494,26 @@ impl QuickOpen {
         };
         let query = query.trim().to_lowercase();
         let mut best = Vec::new();
+        self.rank_limited = false;
+        let mut matches = 0;
         for (index, entry) in entries.iter().enumerate() {
             let Some(rank) = rank(&query, entry) else {
                 continue;
             };
+            matches += 1;
             let key = (rank, index);
             let position = best.partition_point(|&current| current <= key);
             let limit = if self.mode == Mode::Items {
                 1000
             } else {
-                RESULT_LIMIT
+                RANKED_LIMIT
             };
             if position < limit {
                 best.insert(position, key);
                 best.truncate(limit);
             }
         }
+        self.rank_limited = matches > best.len();
         self.results = best
             .into_iter()
             .map(|(_, index)| entries[index].result.clone())
@@ -767,6 +813,24 @@ mod tests {
             );
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn ranked_results_page_beyond_the_first_eight_and_report_cap() {
+        let items = (0..300)
+            .map(|i| Entry::new(Path::new(&format!("file-{i:03}.rs")), &[], None))
+            .collect();
+        let mut picker = QuickOpen::with_entries(Mode::Files, items, None);
+        assert_eq!(picker.results.len(), RANKED_LIMIT);
+        assert!(picker.limited());
+        assert_eq!(picker.visible_results().len(), RESULT_LIMIT);
+        picker.page(true);
+        assert_eq!(picker.selected, 8);
+        assert_eq!(picker.visible_start(), 8);
+        picker.query = "file-299".into();
+        picker.filter();
+        assert_eq!(picker.results.len(), 1);
+        assert!(!picker.limited());
     }
 
     #[test]
