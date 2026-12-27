@@ -6,7 +6,30 @@
 
 use nib_core::search::preserve_case;
 use nib_core::{Buffer, Match, Matcher, SearchOptions};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
 use std::time::{Duration, Instant};
+
+const LONG_SCAN_BYTES: usize = 256 * 1024;
+
+struct LongScanResult {
+    total: usize,
+    before: Vec<Match>,
+    matches: Vec<Match>,
+    truncated: bool,
+}
+struct LongScan {
+    generation: u64,
+    cancelled: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<LongScanResult>,
+}
+impl Drop for LongScan {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Matches kept for navigation/highlighting. Counting continues past this;
 /// replace-all is disabled when the cap is hit (see `truncated`).
@@ -55,6 +78,10 @@ pub struct FindState {
     start_line: usize,
     start_offset: usize,
     before_caret: Vec<Match>,
+    /// Index separating the two ascending runs in caret-relative scan order.
+    wrap_at: Option<usize>,
+    generation: u64,
+    long_scan: Option<LongScan>,
     line: usize,
     pass: u8,
     pub done: bool,
@@ -83,6 +110,9 @@ impl FindState {
             start_line: 0,
             start_offset: 0,
             before_caret: Vec::new(),
+            wrap_at: None,
+            generation: 0,
+            long_scan: None,
             line: 0,
             pass: 0,
             done: true,
@@ -105,6 +135,11 @@ impl FindState {
         self.start_line = buffer.line_of_offset(caret);
         self.start_offset = caret.min(buffer.len_bytes());
         self.before_caret.clear();
+        self.wrap_at = None;
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(scan) = &self.long_scan {
+            scan.cancelled.store(true, Ordering::Relaxed);
+        }
         self.line = self.start_line;
         self.matcher = None;
         if self.query.is_empty() {
@@ -131,6 +166,32 @@ impl FindState {
         let started = Instant::now();
         let lines = buffer.len_lines();
         let mut found = 0usize;
+        if let Some(scan) = self.long_scan.as_ref() {
+            let same_generation = scan.generation == self.generation;
+            match scan.receiver.try_recv() {
+                Ok(result) => {
+                    self.long_scan = None;
+                    if same_generation {
+                        found += result.total;
+                        self.total += result.total;
+                        self.truncated |= result.truncated;
+                        self.before_caret.extend(result.before);
+                        self.matches.extend(result.matches);
+                        self.line += 1;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.long_scan = None;
+                    if same_generation {
+                        self.error = Some("Background line search stopped".into());
+                        self.truncated = true;
+                        self.done = true;
+                        return false;
+                    }
+                }
+            }
+        }
         while !self.done && started.elapsed() < budget {
             let pass_end = if self.pass == 0 {
                 lines
@@ -139,35 +200,95 @@ impl FindState {
             };
             if self.line >= pass_end {
                 if self.pass == 0 && self.start_line > 0 {
+                    self.wrap_at = Some(self.matches.len());
                     self.pass = 1;
                     self.line = 0;
                     continue;
                 }
                 let remaining = self.cap.saturating_sub(self.matches.len());
                 self.truncated |= self.before_caret.len() > remaining;
+                self.wrap_at.get_or_insert(self.matches.len());
                 self.matches
                     .extend(self.before_caret.drain(..).take(remaining));
                 self.done = true;
                 break;
             }
-            let n = buffer.find_in_line_into(matcher, self.line, &mut self.matches);
+            let is_initial_line = self.pass == 0 && self.line == self.start_line;
+            if let Some((start, end)) = buffer.line_content_range(self.line) {
+                if end - start > LONG_SCAN_BYTES {
+                    let rope = buffer.rope().clone();
+                    let matcher = matcher.clone();
+                    let before_cap = self.cap.saturating_sub(self.before_caret.len());
+                    let cap = self.cap.saturating_sub(self.matches.len());
+                    let caret = is_initial_line.then_some(self.start_offset);
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let cancel = cancelled.clone();
+                    let (send, receiver) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let text = rope.byte_slice(start..end).to_string();
+                        let mut result = LongScanResult {
+                            total: 0,
+                            before: Vec::new(),
+                            matches: Vec::new(),
+                            truncated: false,
+                        };
+                        matcher.for_each_in_while(&text, start, |m| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return false;
+                            }
+                            result.total += 1;
+                            let (target, cap) = if caret.is_some_and(|caret| m.start < caret) {
+                                (&mut result.before, before_cap)
+                            } else {
+                                (&mut result.matches, cap)
+                            };
+                            if target.len() < cap {
+                                target.push(m);
+                            } else {
+                                result.truncated = true;
+                            }
+                            true
+                        });
+                        let _ = send.send(result);
+                    });
+                    self.long_scan = Some(LongScan {
+                        generation: self.generation,
+                        cancelled,
+                        receiver,
+                    });
+                    break;
+                }
+            }
+            let mut n = 0;
+            buffer.for_each_match_in_line(matcher, self.line, |m| {
+                n += 1;
+                let target = if is_initial_line && m.start < self.start_offset {
+                    &mut self.before_caret
+                } else {
+                    &mut self.matches
+                };
+                if target.len() < self.cap {
+                    target.push(m);
+                } else {
+                    self.truncated = true;
+                }
+            });
             self.total += n;
             found += n;
-            if self.pass == 0 && self.line == self.start_line {
-                let earlier = self
-                    .matches
-                    .partition_point(|m| m.start < self.start_offset);
-                self.truncated |= earlier > self.cap;
-                self.before_caret
-                    .extend(self.matches.drain(..earlier).take(self.cap));
-            }
-            if self.matches.len() > self.cap {
-                self.matches.truncate(self.cap);
-                self.truncated = true;
-            }
             self.line += 1;
         }
         found > 0
+    }
+
+    /// Binary-search both sorted runs without changing navigation order.
+    pub(crate) fn visible_matches(&self, start: usize, end: usize) -> impl Iterator<Item = &Match> {
+        let split = self.wrap_at.unwrap_or(self.matches.len());
+        let (first, second) = self.matches.split_at(split);
+        [first, second].into_iter().flat_map(move |run| {
+            let lo = run.partition_point(|m| m.end <= start);
+            let hi = run.partition_point(|m| m.start < end).max(lo);
+            run[lo..hi].iter()
+        })
     }
 
     /// Drive the scanner until completion or until the caller's budget expires.
@@ -176,6 +297,9 @@ impl FindState {
         let started = Instant::now();
         while !self.done && started.elapsed() < budget {
             let _ = self.step(buffer, Duration::from_millis(4));
+            if self.long_scan.is_some() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         self.done
     }
@@ -388,6 +512,38 @@ pub fn parse_goto(input: &str, buffer: &Buffer) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_line_search_runs_off_thread_and_caps_retained_matches() {
+        let b = Buffer::from_text(&"x".repeat(1_000_000));
+        let mut f = FindState::new();
+        f.cap = 10;
+        f.query = "x".into();
+        f.restart(&b, 0);
+        f.step(&b, Duration::from_millis(3));
+        assert!(f.long_scan.is_some());
+        assert!(!f.done);
+        assert!(f.finish(&b, Duration::from_secs(5)));
+        assert_eq!(f.total, 1_000_000);
+        assert_eq!(f.matches.len(), 10);
+        assert!(f.truncated);
+    }
+
+    #[test]
+    fn visible_matches_searches_both_runs_in_caret_order() {
+        let b = Buffer::from_text("a a\na a\na a");
+        let mut f = FindState::new();
+        f.query = "a".into();
+        f.restart(&b, 6);
+        assert!(f.finish(&b, Duration::from_secs(1)));
+        let expected: Vec<_> = f
+            .matches
+            .iter()
+            .filter(|m| (2..8).contains(&m.start))
+            .collect();
+        assert_eq!(f.visible_matches(2, 8).collect::<Vec<_>>(), expected);
+        assert_eq!(f.visible_matches(0, b.len_bytes()).count(), 6);
+    }
 
     #[test]
     fn navigation_waits_for_a_match_without_wrapping_while_scanning() {

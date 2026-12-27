@@ -47,6 +47,7 @@ pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+#[derive(Clone)]
 enum Engine {
     Literal(String),
     /// Needle lowercased; lines are ASCII-lowercased before searching.
@@ -54,6 +55,7 @@ enum Engine {
     Pattern(Regex),
 }
 
+#[derive(Clone)]
 pub struct Matcher {
     engine: Engine,
     whole_word: bool,
@@ -100,17 +102,22 @@ impl Matcher {
     /// `base` (the absolute byte offset of `text` in the buffer). Allocation
     /// free so whole-document scans can count without collecting.
     pub fn for_each_in(&self, text: &str, base: usize, f: &mut impl FnMut(Match)) {
+        self.for_each_in_while(text, base, |m| {
+            f(m);
+            true
+        });
+    }
+
+    /// Like for_each_in, but a visitor can stop a cancelled background scan.
+    pub fn for_each_in_while(&self, text: &str, base: usize, mut f: impl FnMut(Match) -> bool) {
         let mut push = |start: usize, end: usize| {
-            if start >= end {
-                return; // zero-width matches are skipped
-            }
-            if self.whole_word && !Self::boundary_ok(text, start, end) {
-                return;
+            if start >= end || (self.whole_word && !Self::boundary_ok(text, start, end)) {
+                return true;
             }
             f(Match {
                 start: base + start,
                 end: base + end,
-            });
+            })
         };
         match &self.engine {
             Engine::Literal(needle) => {
@@ -118,7 +125,9 @@ impl Matcher {
                 while let Some(i) = text[pos..].find(needle.as_str()) {
                     let s = pos + i;
                     let e = s + needle.len();
-                    push(s, e);
+                    if !push(s, e) {
+                        break;
+                    }
                     pos = e;
                 }
             }
@@ -128,13 +137,17 @@ impl Matcher {
                 while let Some(i) = lowered[pos..].find(needle.as_str()) {
                     let s = pos + i;
                     let e = s + needle.len();
-                    push(s, e);
+                    if !push(s, e) {
+                        break;
+                    }
                     pos = e;
                 }
             }
             Engine::Pattern(re) => {
                 for m in re.find_iter(text) {
-                    push(m.start(), m.end());
+                    if !push(m.start(), m.end()) {
+                        break;
+                    }
                 }
             }
         }

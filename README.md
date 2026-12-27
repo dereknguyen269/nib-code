@@ -90,6 +90,7 @@ cargo clippy --workspace --all-targets
 # Core-only tests and a 100 MB buffer smoke benchmark
 cargo test -p nib-core
 cargo run --release -p nib-core --example perf
+RUNS=5 scripts/bench-core.sh
 ```
 
 The [CI workflow](.github/workflows/ci.yml) runs formatting, Clippy, tests, and
@@ -103,7 +104,7 @@ testing conventions.
 
 The targets are a first frame under 50 ms, text ready under 150 ms, keystroke to
 pixel under 10 ms at p95, and a 100 MB file open under one second. Benchmark
-inputs and recorded measurements live in `results/`.
+inputs and recorded measurements live in `results/`. See [the performance guide](docs/performance.md) for current measurements and verification steps.
 
 ```sh
 # Launch benchmark: release build, 10 runs (requires Python 3 and a GUI session)

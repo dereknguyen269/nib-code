@@ -1,5 +1,5 @@
-//! The text buffer: a `ropey` rope plus an incrementally maintained line
-//! index, grapheme-aware selections, and a branching undo tree.
+//! The text buffer: a `ropey` rope with tree-indexed lines, grapheme-aware
+//! selections, and a branching undo tree.
 //!
 //! All public offsets are **byte offsets**, always on UTF-8 char boundaries
 //! (cursor movement additionally snaps to grapheme boundaries). Line
@@ -16,7 +16,7 @@ use ropey::Rope;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineEnding {
@@ -92,76 +92,22 @@ fn normalize_with_goals(
     out
 }
 
-/// Byte offsets just past each line terminator (`\n`, `\r\n`, or `\r`) in `text`.
-fn terminator_ends(text: &str) -> Vec<usize> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut it = memchr2_iter(b'\n', b'\r', bytes).peekable();
-    while let Some(p) = it.next() {
-        if bytes[p] == b'\r' {
-            if it.peek() == Some(&(p + 1)) {
-                it.next();
-                out.push(p + 2);
-            } else {
-                out.push(p + 1);
-            }
-        } else {
-            out.push(p + 1);
-        }
-    }
-    out
-}
-
-/// Full line index scan over the rope's chunks (used on load only; edits
-/// splice the index incrementally). Handles a CRLF split across chunks.
-fn build_line_index(rope: &Rope) -> (Vec<usize>, LineEnding) {
-    let mut starts = vec![0usize];
-    let mut ending: Option<LineEnding> = None;
-    let mut base = 0usize; // byte offset of current chunk start
-    let mut pending_cr = false; // previous chunk ended with '\r'
+/// Preserve the first line-ending style without constructing a second line index.
+fn detect_line_ending(rope: &Rope) -> LineEnding {
     for chunk in rope.chunks() {
-        let bytes: &[u8] = chunk.as_bytes();
-        let mut i = 0usize;
-        if pending_cr {
-            pending_cr = false;
-            if bytes.first() == Some(&b'\n') {
-                i = 1; // '\n' half of a split CRLF: line start already recorded
-            }
-        }
-        let mut it = memchr2_iter(b'\n', b'\r', &bytes[i..]).peekable();
-        while let Some(rel) = it.next() {
-            let p = i + rel;
-            if bytes[p] == b'\n' {
-                if ending.is_none() {
-                    ending = Some(LineEnding::Lf);
-                }
-                starts.push(base + p + 1);
+        if let Some(i) = memchr2_iter(b'\n', b'\r', chunk.as_bytes()).next() {
+            return if chunk.as_bytes()[i] == b'\n' {
+                LineEnding::Lf
             } else {
-                // '\r'
-                if ending.is_none() {
-                    ending = Some(LineEnding::Crlf);
-                }
-                if p + 1 == bytes.len() {
-                    starts.push(base + p + 1);
-                    pending_cr = true;
-                } else if it.peek() == Some(&(p + 1 - i)) {
-                    it.next(); // consume the '\n' of CRLF
-                    starts.push(base + p + 2);
-                } else {
-                    starts.push(base + p + 1);
-                }
-            }
+                LineEnding::Crlf
+            };
         }
-        base += bytes.len();
     }
-    (starts, ending.unwrap_or(LineEnding::Lf))
+    LineEnding::Lf
 }
 
 pub struct Buffer {
     rope: Rope,
-    /// Byte offset of each line's start. `line_starts[0] == 0` always; a
-    /// trailing terminator produces a final empty line starting at `len`.
-    line_starts: Vec<usize>,
     line_ending: LineEnding,
     selections: Vec<Selection>,
     /// Per-selection desired column (byte offset from line start) remembered
@@ -185,10 +131,9 @@ impl Buffer {
 
     pub fn from_text(text: &str) -> Self {
         let rope = Rope::from_str(text);
-        let (line_starts, line_ending) = build_line_index(&rope);
+        let line_ending = detect_line_ending(&rope);
         Self {
             rope,
-            line_starts,
             line_ending,
             selections: vec![Selection::caret(0)],
             goal_cols: vec![None],
@@ -201,10 +146,9 @@ impl Buffer {
 
     pub fn from_reader<R: Read>(mut reader: R) -> io::Result<Self> {
         let rope = Rope::from_reader(&mut reader)?;
-        let (line_starts, line_ending) = build_line_index(&rope);
+        let line_ending = detect_line_ending(&rope);
         Ok(Self {
             rope,
-            line_starts,
             line_ending,
             selections: vec![Selection::caret(0)],
             goal_cols: vec![None],
@@ -268,7 +212,7 @@ impl Buffer {
         self.rope.len_chars()
     }
     pub fn len_lines(&self) -> usize {
-        self.line_starts.len()
+        self.rope.len_lines()
     }
     pub fn is_empty(&self) -> bool {
         self.rope.len_bytes() == 0
@@ -307,90 +251,88 @@ impl Buffer {
         o
     }
 
-    /// Absolute grapheme boundaries (incl. both ends) within one line.
-    fn grapheme_boundaries_of_line(&self, line: usize) -> Vec<usize> {
-        let (s, e) = self.line_range(line).unwrap_or((0, 0));
-        let text = self.slice(s, e);
-        let mut v: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| s + i).collect();
-        v.push(e);
-        v
+    /// Traverse the rope directly, requesting context only when a cluster
+    /// crosses a chunk boundary. Long physical lines no longer allocate a
+    /// String plus every grapheme boundary for a single cursor move.
+    fn grapheme_boundary(&self, offset: usize, forward: bool) -> usize {
+        let len = self.len_bytes();
+        let mut cursor = GraphemeCursor::new(offset, len, true);
+        let (mut chunk, mut start, _, _) = self.rope.chunk_at_byte(offset);
+        loop {
+            let result = if forward {
+                cursor.next_boundary(chunk, start)
+            } else {
+                cursor.prev_boundary(chunk, start)
+            };
+            match result {
+                Ok(Some(boundary)) => return boundary,
+                Ok(None) => return if forward { len } else { 0 },
+                Err(GraphemeIncomplete::NextChunk) => {
+                    (chunk, start, _, _) = self.rope.chunk_at_byte(start + chunk.len());
+                }
+                Err(GraphemeIncomplete::PrevChunk) => {
+                    (chunk, start, _, _) = self.rope.chunk_at_byte(start - 1);
+                }
+                Err(GraphemeIncomplete::PreContext(end)) => {
+                    let (context, context_start, _, _) = self.rope.chunk_at_byte(end - 1);
+                    cursor.provide_context(&context[..end - context_start], context_start);
+                }
+                Err(GraphemeIncomplete::InvalidOffset) => unreachable!("valid rope chunk"),
+            }
+        }
     }
 
     pub fn next_grapheme_boundary(&self, offset: usize) -> usize {
-        let offset = self.snap_down_char(offset);
-        if offset >= self.len_bytes() {
-            return self.len_bytes();
-        }
-        let line = self.line_of_offset(offset);
-        let bounds = self.grapheme_boundaries_of_line(line);
-        match bounds.partition_point(|&b| b <= offset) {
-            i if i < bounds.len() => bounds[i],
-            _ => self.len_bytes(),
-        }
+        self.grapheme_boundary(self.snap_down_char(offset), true)
     }
 
     pub fn prev_grapheme_boundary(&self, offset: usize) -> usize {
-        let offset = self.snap_down_char(offset).min(self.len_bytes());
-        if offset == 0 {
-            return 0;
-        }
-        // Line containing the char just before offset (offset at a line
-        // start therefore looks at the previous line's terminator cluster).
-        let line = self.line_of_offset(offset - 1);
-        let bounds = self.grapheme_boundaries_of_line(line);
-        let n = bounds.partition_point(|&b| b < offset);
-        if n == 0 {
-            bounds[0]
-        } else {
-            bounds[n - 1]
-        }
+        self.grapheme_boundary(self.snap_down_char(offset), false)
     }
 
     pub fn snap_down_grapheme(&self, offset: usize) -> usize {
-        let offset = self.snap_down_char(offset).min(self.len_bytes());
+        let offset = self.snap_down_char(offset);
         if offset == 0 || offset == self.len_bytes() {
             return offset;
         }
-        let line = self.line_of_offset(offset);
-        let bounds = self.grapheme_boundaries_of_line(line);
-        let n = bounds.partition_point(|&b| b <= offset);
-        if n == 0 {
-            bounds[0]
-        } else {
-            bounds[n - 1]
+        let mut cursor = GraphemeCursor::new(offset, self.len_bytes(), true);
+        let (chunk, start, _, _) = self.rope.chunk_at_byte(offset);
+        loop {
+            match cursor.is_boundary(chunk, start) {
+                Ok(true) => return offset,
+                Ok(false) => return self.grapheme_boundary(offset, false),
+                Err(GraphemeIncomplete::PreContext(end)) => {
+                    let (context, context_start, _, _) = self.rope.chunk_at_byte(end - 1);
+                    cursor.provide_context(&context[..end - context_start], context_start);
+                }
+                Err(_) => unreachable!("boundary check has a valid rope chunk"),
+            }
         }
     }
 
     // -- line index --------------------------------------------------------
 
     pub fn line_of_offset(&self, offset: usize) -> usize {
-        let offset = offset.min(self.len_bytes());
-        // line_starts[0] == 0 <= offset, so partition_point >= 1.
-        self.line_starts.partition_point(|&s| s <= offset) - 1
+        self.rope.byte_to_line(offset.min(self.len_bytes()))
     }
 
     pub fn line_start(&self, line: usize) -> Option<usize> {
-        self.line_starts.get(line).copied()
+        (line < self.len_lines()).then(|| self.rope.line_to_byte(line))
     }
 
     /// `(start, end)` byte range including the line terminator.
     pub fn line_range(&self, line: usize) -> Option<(usize, usize)> {
-        let start = *self.line_starts.get(line)?;
-        let end = self
-            .line_starts
-            .get(line + 1)
-            .copied()
-            .unwrap_or_else(|| self.len_bytes());
-        Some((start, end))
+        let start = self.line_start(line)?;
+        Some((start, self.rope.line_to_byte(line + 1)))
     }
 
     /// `(start, end)` byte range excluding the line terminator.
     pub fn line_content_range(&self, line: usize) -> Option<(usize, usize)> {
         let (s, mut e) = self.line_range(line)?;
-        if e > s && self.char_at_byte(e - 1) == Some('\n') {
+        if e > s && self.rope.byte(e - 1) == b'\n' {
             e -= 1;
         }
-        if e > s && self.char_at_byte(e - 1) == Some('\r') {
+        if e > s && self.rope.byte(e - 1) == b'\r' {
             e -= 1;
         }
         Some((s, e))
@@ -407,7 +349,7 @@ impl Buffer {
     pub fn offset_to_line_col(&self, offset: usize) -> (usize, usize) {
         let offset = self.snap_down_char(offset);
         let line = self.line_of_offset(offset);
-        (line, offset - self.line_starts[line])
+        (line, offset - self.rope.line_to_byte(line))
     }
 
     /// Column is a byte offset from the line start, clamped to the line's
@@ -417,27 +359,6 @@ impl Buffer {
         let (s, e) = self.line_content_range(line).unwrap();
         let target = (s + col_bytes).min(e);
         self.snap_down_grapheme(target)
-    }
-
-    /// Splice the line index for a replacement of `[start, end)` by `repl`.
-    /// Only line starts inside the replaced region are rebuilt; the suffix
-    /// shifts by the length delta (one `memmove` of the `Vec` tail).
-    fn splice_line_index(&mut self, start: usize, end: usize, repl: &str) {
-        let first_removed = self.line_starts.partition_point(|&s| s <= start);
-        let removed_end = self.line_starts.partition_point(|&s| s <= end);
-        let repl_start = start + repl.len();
-        // Shift suffix line starts in place by the length delta.
-        for s in &mut self.line_starts[removed_end..] {
-            *s = *s - end + repl_start;
-        }
-        // New line starts created by terminators in the replacement.
-        // (All < first shifted suffix start, which is > repl_start.)
-        let candidates: Vec<usize> = terminator_ends(repl)
-            .iter()
-            .map(|after| start + after)
-            .collect();
-        self.line_starts
-            .splice(first_removed..removed_end, candidates);
     }
 
     // -- raw replacement (no undo recording) -------------------------------
@@ -457,38 +378,10 @@ impl Buffer {
         self.dirty_from_line.take()
     }
 
-    /// Bulk edits skip the incremental line-index splice (which is O(lines
-    /// after the edit) and rebuild the index once instead. Replace-all over
-    /// thousands of matches would otherwise be quadratic.
-    const BULK_EDIT_THRESHOLD: usize = 64;
-
-    /// Same as `apply_replace_raw`, but the line index is left stale.
-    /// Callers must `rebuild_line_index()` once after a run of bulk edits.
-    fn apply_replace_raw_bulk(&mut self, start: usize, end: usize, repl: &str) {
-        debug_assert!(start <= end && end <= self.len_bytes());
-        debug_assert!(self.is_char_boundary(start) && self.is_char_boundary(end));
-        let cs = self.rope.byte_to_char(start);
-        let ce = self.rope.byte_to_char(end);
-        if cs < ce {
-            self.rope.remove(cs..ce);
-        }
-        if !repl.is_empty() {
-            self.rope.insert(cs, repl);
-        }
-        self.version = self.version.wrapping_add(1);
-    }
-
-    fn rebuild_line_index(&mut self) {
-        let (starts, ending) = build_line_index(&self.rope);
-        self.line_starts = starts;
-        self.line_ending = ending;
-    }
-
     fn apply_replace_raw(&mut self, start: usize, end: usize, repl: &str) {
         debug_assert!(start <= end && end <= self.len_bytes());
         debug_assert!(self.is_char_boundary(start) && self.is_char_boundary(end));
         let start_line = self.line_of_offset(start);
-        self.splice_line_index(start, end, repl);
         let cs = self.rope.byte_to_char(start);
         let ce = self.rope.byte_to_char(end);
         if cs < ce {
@@ -505,28 +398,15 @@ impl Buffer {
     }
 
     fn apply_group(&mut self, edit: &EditGroup, forward: bool) {
-        let bulk = edit.replacements.len() > Self::BULK_EDIT_THRESHOLD;
-        let apply = |this: &mut Self, start: usize, end: usize, text: &str| {
-            if bulk {
-                this.apply_replace_raw_bulk(start, end, text);
-            } else {
-                this.apply_replace_raw(start, end, text);
-            }
-        };
         if forward {
             for r in &edit.replacements {
-                apply(self, r.start, r.start + r.old.len(), &r.new);
+                self.apply_replace_raw(r.start, r.start + r.old.len(), &r.new);
             }
         } else {
             for r in edit.replacements.iter().rev() {
                 debug_assert_eq!(self.slice(r.start, r.start + r.new.len()), r.new);
-                apply(self, r.start, r.start + r.new.len(), &r.old);
+                self.apply_replace_raw(r.start, r.start + r.new.len(), &r.old);
             }
-        }
-        if bulk {
-            // A document-wide edit invalidates the whole shaped-line cache.
-            self.rebuild_line_index();
-            self.dirty_from_line = Some(0);
         }
     }
 
@@ -587,29 +467,23 @@ impl Buffer {
         self.reset_goals();
         self.clear_expand_stack();
 
-        let bulk = ranges.len() > Self::BULK_EDIT_THRESHOLD;
         let mut replacements = Vec::with_capacity(ranges.len());
         for (s, e, t) in ranges.iter().rev() {
             let old = self.slice(*s, *e);
-            if bulk {
-                self.apply_replace_raw_bulk(*s, *e, t);
-            } else {
-                self.apply_replace_raw(*s, *e, t);
-            }
+            self.apply_replace_raw(*s, *e, t);
             replacements.push(Replacement {
                 start: *s,
                 old,
                 new: t.clone(),
             });
         }
-        if bulk {
-            self.rebuild_line_index();
-            self.dirty_from_line = Some(0);
-        }
+        let selection_bytes = (sel_before.capacity() + self.selections.len())
+            .saturating_mul(std::mem::size_of::<Selection>());
         self.undo_tree.record(
             EditGroup { replacements },
             sel_before,
             self.selections.clone(),
+            selection_bytes,
         );
     }
 
@@ -624,49 +498,58 @@ impl Buffer {
         out
     }
 
-    /// Append a line's matches to `out` (no per-line temporary Vec, so the
-    /// UI's progressive scan allocates only its own match buffer).
+    /// Append a line's matches without a temporary per-line result list.
     pub fn find_in_line_into(&self, matcher: &Matcher, line: usize, out: &mut Vec<Match>) -> usize {
-        let Some((s, e)) = self.line_content_range(line) else {
-            return 0;
-        };
         let before = out.len();
-        let slice = self.rope.byte_slice(s..e);
-        match slice.as_str() {
-            Some(text) => matcher.find_in(text, s, out),
-            None => matcher.find_in(&slice.to_string(), s, out),
-        }
+        self.for_each_match_in_line(matcher, line, |m| out.push(m));
         out.len() - before
     }
 
-    /// All matches in the document, in ascending order. Sync whole-document
-    /// API for tests/benches; the UI scans line-by-line in bounded slices.
+    /// Visit matches without retaining them (e.g. after hitting a UI match cap).
+    pub fn for_each_match_in_line(
+        &self,
+        matcher: &Matcher,
+        line: usize,
+        mut visit: impl FnMut(Match),
+    ) {
+        let Some((s, e)) = self.line_content_range(line) else {
+            return;
+        };
+        let slice = self.rope.byte_slice(s..e);
+        match slice.as_str() {
+            Some(text) => matcher.for_each_in(text, s, &mut visit),
+            None => matcher.for_each_in(&slice.to_string(), s, &mut visit),
+        }
+    }
+
+    /// All matches in the document, in ascending order.
     pub fn find_matches(&self, matcher: &Matcher) -> Vec<Match> {
         let mut out = Vec::new();
-        for line in 0..self.len_lines() {
-            out.extend(self.find_in_line(matcher, line));
-        }
+        self.for_each_match(matcher, |m| out.push(m));
         out
     }
 
     pub fn count_matches(&self, matcher: &Matcher) -> usize {
-        let mut n = 0usize;
-        for line in 0..self.len_lines() {
-            let Some((s, e)) = self.line_content_range(line) else {
-                continue;
-            };
-            let slice = self.rope.byte_slice(s..e);
-            let mut count = |_m: Match| n += 1;
-            match slice.as_str() {
-                Some(text) => matcher.for_each_in(text, s, &mut count),
-                None => matcher.for_each_in(&slice.to_string(), s, &mut count),
-            }
-        }
+        let mut n = 0;
+        self.for_each_match(matcher, |_| n += 1);
         n
     }
 
-    /// Apply sorted, non-overlapping replacements as one undo group
-    /// (replace-all). Returns the number of replacements applied.
+    /// Ropey's line iterator is linear; repeated line_to_byte lookups are not.
+    fn for_each_match(&self, matcher: &Matcher, mut visit: impl FnMut(Match)) {
+        let mut base = 0;
+        for line in self.rope.lines() {
+            if let Some(text) = line.as_str() {
+                matcher.for_each_in(text.trim_end_matches(['\r', '\n']), base, &mut visit);
+            } else {
+                let text = line.to_string();
+                matcher.for_each_in(text.trim_end_matches(['\r', '\n']), base, &mut visit);
+            }
+            base += line.len_bytes();
+        }
+    }
+
+    /// Apply sorted, non-overlapping replacements as one undo group.
     pub fn replace_matches(&mut self, edits: Vec<(usize, usize, String)>) -> usize {
         self.apply_match_edits(edits, false)
     }
@@ -1966,6 +1849,15 @@ impl Buffer {
         }
     }
 
+    /// Bound retained undo history, preserving the newest undo transaction.
+    pub fn set_undo_budget(&mut self, bytes: usize) {
+        self.undo_tree.set_budget(bytes);
+    }
+
+    pub fn undo_history_bytes(&self) -> usize {
+        self.undo_tree.bytes()
+    }
+
     pub fn can_undo(&self) -> bool {
         self.undo_tree.can_undo()
     }
@@ -2093,6 +1985,69 @@ mod tests {
 
         assert_eq!(Buffer::from_text("").len_lines(), 1);
         assert_eq!(Buffer::from_text("\n").len_lines(), 2);
+    }
+
+    #[test]
+    fn line_index_handles_crlf_edits_and_non_ascii_separators() {
+        let mut b = Buffer::from_text("a\rX\nb\u{2028}c\r\n");
+        assert_eq!(b.len_lines(), 4);
+        b.replace_range(2, 3, "");
+        assert_eq!(b.text(), "a\r\nb\u{2028}c\r\n");
+        assert_eq!(b.len_lines(), 3);
+        assert_eq!(b.line_start(1), Some(3));
+        assert_eq!(b.line_of_offset(2), 0);
+        assert!(b.undo());
+        assert_eq!(b.len_lines(), 4);
+        assert!(b.redo());
+        assert_eq!(b.len_lines(), 3);
+    }
+
+    #[test]
+    fn grapheme_cursor_matches_contiguous_unicode_across_rope_chunks() {
+        use unicode_segmentation::UnicodeSegmentation;
+        let text = format!(
+            "{}{}{}",
+            "x".repeat(1019),
+            "e\u{301}👨‍👩‍👧🇻🇳\r\n".repeat(300),
+            "a".repeat(2000)
+        );
+        let b = Buffer::from_text(&text);
+        let boundaries: Vec<_> = text
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain([text.len()])
+            .collect();
+        for i in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+            let next = boundaries.partition_point(|&p| p <= i);
+            let prev = boundaries.partition_point(|&p| p < i).saturating_sub(1);
+            assert_eq!(
+                b.next_grapheme_boundary(i),
+                *boundaries.get(next).unwrap_or(&text.len()),
+                "next at {i}"
+            );
+            assert_eq!(b.prev_grapheme_boundary(i), boundaries[prev], "prev at {i}");
+            assert_eq!(b.snap_down_grapheme(i), boundaries[next - 1], "snap at {i}");
+        }
+    }
+
+    #[test]
+    fn undo_budget_keeps_current_text_latest_edit_and_unique_revisions() {
+        let mut b = Buffer::new();
+        b.set_undo_budget(1024);
+        for _ in 0..100 {
+            b.insert_str("abcdefghijklmnop");
+        }
+        let final_revision = b.revision();
+        let final_text = b.text();
+        assert!(b.undo_history_bytes() <= 1024);
+        assert!(b.undo());
+        assert_eq!(b.len_bytes(), final_text.len() - 16);
+        assert!(b.redo());
+        assert_eq!(b.text(), final_text);
+        assert!(b.undo());
+        b.insert_str("new branch");
+        assert!(b.revision() > final_revision);
+        assert!(b.text().ends_with("new branch"));
     }
 
     #[test]
@@ -2499,7 +2454,7 @@ mod tests {
     #[test]
     fn bulk_replace_keeps_line_index_and_undo() {
         use crate::search::Matcher;
-        // > BULK_EDIT_THRESHOLD matches so the rebuild path runs.
+        // Many edits exercise the tree index and undo.
         let mut src = String::new();
         for i in 0..200 {
             src.push_str(&format!("line {i} alpha beta\n"));

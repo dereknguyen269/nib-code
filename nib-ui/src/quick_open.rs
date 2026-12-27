@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 const RESULT_LIMIT: usize = 8;
@@ -46,13 +46,48 @@ struct Entry {
     searchable: String,
 }
 
+/// Cache ranking strings, not ignore decisions. Each reopen walks the
+/// current ignore-aware path set on a worker before reusing an index.
+#[derive(Clone, Default)]
+pub struct FileIndex(Arc<Mutex<Option<CachedIndex>>>);
+
+struct CachedIndex {
+    roots: Vec<PathBuf>,
+    paths: Vec<PathBuf>,
+    entries: Arc<Vec<Entry>>,
+}
+
+impl FileIndex {
+    fn entries(&self, roots: &[PathBuf], mut paths: Vec<PathBuf>) -> Arc<Vec<Entry>> {
+        paths.sort_unstable();
+        let mut cache = self.0.lock().unwrap();
+        if let Some(previous) = cache.as_ref() {
+            if previous.roots == roots && previous.paths == paths {
+                return previous.entries.clone();
+            }
+        }
+        let mut entries: Vec<_> = paths
+            .iter()
+            .map(|path| Entry::new(path, roots, None))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.result.label.cmp(&b.result.label));
+        let entries = Arc::new(entries);
+        *cache = Some(CachedIndex {
+            roots: roots.to_vec(),
+            paths,
+            entries: entries.clone(),
+        });
+        entries
+    }
+}
+
 pub struct QuickOpen {
     pub mode: Mode,
     pub query: String,
     pub selected: usize,
     pub results: Vec<SearchResult>,
-    pending: Option<Receiver<(Vec<Entry>, bool)>>,
-    entries: Vec<Entry>,
+    pending: Option<Receiver<(Arc<Vec<Entry>>, bool)>>,
+    entries: Arc<Vec<Entry>>,
     commands: Vec<Entry>,
     limited: bool,
     text_search: Option<TextSearch>,
@@ -163,20 +198,26 @@ impl QuickOpen {
         &self.results[start..(start + RESULT_LIMIT).min(self.results.len())]
     }
 
+    #[cfg(test)]
     pub fn new(
         roots: Vec<PathBuf>,
         recent: impl IntoIterator<Item = PathBuf>,
         ready: impl FnOnce() + Send + 'static,
     ) -> Self {
+        Self::new_with_index(roots, recent, ready, FileIndex::default())
+    }
+
+    pub fn new_with_index(
+        roots: Vec<PathBuf>,
+        recent: impl IntoIterator<Item = PathBuf>,
+        ready: impl FnOnce() + Send + 'static,
+        index: FileIndex,
+    ) -> Self {
         let pending = (!roots.is_empty()).then(|| {
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || {
                 let (paths, limited) = scan_folders(&roots);
-                let mut entries: Vec<_> = paths
-                    .into_iter()
-                    .map(|path| Entry::new(&path, &roots, None))
-                    .collect();
-                entries.sort_unstable_by(|a, b| a.result.label.cmp(&b.result.label));
+                let entries = index.entries(&roots, paths);
                 if sender.send((entries, limited)).is_ok() {
                     ready();
                 }
@@ -201,7 +242,8 @@ impl QuickOpen {
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            if sender.send(scan_functions(&roots, open())).is_ok() {
+            let (entries, limited) = scan_functions(&roots, open());
+            if sender.send((Arc::new(entries), limited)).is_ok() {
                 ready();
             }
         });
@@ -211,7 +253,7 @@ impl QuickOpen {
     fn with_entries(
         mode: Mode,
         entries: Vec<Entry>,
-        pending: Option<Receiver<(Vec<Entry>, bool)>>,
+        pending: Option<Receiver<(Arc<Vec<Entry>>, bool)>>,
     ) -> Self {
         let mut picker = Self {
             mode,
@@ -219,7 +261,7 @@ impl QuickOpen {
             selected: 0,
             results: Vec::new(),
             pending,
-            entries,
+            entries: Arc::new(entries),
             commands: Vec::new(),
             limited: false,
             text_search: None,
@@ -402,11 +444,11 @@ impl QuickOpen {
         }
         let (entries, query) = if self.searching_commands() {
             (
-                &self.commands,
+                self.commands.as_slice(),
                 self.query.strip_prefix('>').unwrap_or(&self.query),
             )
         } else {
-            (&self.entries, self.query.as_str())
+            (self.entries.as_slice(), self.query.as_str())
         };
         let query = query.trim().to_lowercase();
         let mut best = Vec::new();
@@ -889,6 +931,25 @@ mod tests {
         picker.filter();
         assert_eq!(picker.results[0].command, None);
         assert_eq!(picker.results[0].path, Path::new("theme.rs"));
+    }
+
+    #[test]
+    fn file_index_reuses_only_exact_fresh_path_set() {
+        let root = PathBuf::from("/project");
+        let index = FileIndex::default();
+        let first = index.entries(
+            std::slice::from_ref(&root),
+            vec![root.join("a.rs"), root.join("b.rs")],
+        );
+        let second = index.entries(
+            std::slice::from_ref(&root),
+            vec![root.join("b.rs"), root.join("a.rs")],
+        );
+        assert!(Arc::ptr_eq(&first, &second));
+        let third = index.entries(std::slice::from_ref(&root), vec![root.join("b.rs")]);
+        assert!(!Arc::ptr_eq(&second, &third));
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].result.path, root.join("b.rs"));
     }
 
     #[test]

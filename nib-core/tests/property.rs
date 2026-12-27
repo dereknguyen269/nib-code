@@ -480,3 +480,57 @@ proptest! {
         }
     }
 }
+
+// Compare the tree's CR/LF/CRLF line index with a byte-level model after
+// arbitrary UTF-8-safe edits, including edits that join or split CRLF.
+fn mixed_line_starts(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut starts = vec![0];
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            i += 1;
+            if bytes.get(i) == Some(&b'\n') {
+                i += 1;
+            }
+            starts.push(i);
+        } else if bytes[i] == b'\n' {
+            i += 1;
+            starts.push(i);
+        } else {
+            i += 1;
+        }
+    }
+    starts
+}
+
+proptest! {
+    #[test]
+    fn mixed_unicode_line_index_matches_naive_edits(
+        initial in prop::collection::vec(prop_oneof![Just("a"), Just("é"), Just("🙂"), Just("\r"), Just("\n"), Just("\r\n"), Just("\u{2028}")], 0..100),
+        edits in prop::collection::vec((any::<usize>(), any::<usize>(),
+            prop_oneof![Just(""), Just("x"), Just("\r"), Just("\n"), Just("\r\n"), Just("👩‍💻")]), 0..60),
+    ) {
+        let mut model = initial.concat();
+        let mut b = Buffer::from_text(&model);
+        for (lo, hi, replacement) in edits {
+            let boundaries: Vec<_> = model.char_indices().map(|(i, _)| i).chain([model.len()]).collect();
+            let a = boundaries[lo % boundaries.len()];
+            let z = boundaries[hi % boundaries.len()];
+            let (a, z) = (a.min(z), a.max(z));
+            b.replace_range(a, z, replacement);
+            model.replace_range(a..z, replacement);
+            prop_assert_eq!(b.text(), model.as_str());
+            let starts = mixed_line_starts(&model);
+            prop_assert_eq!(b.len_lines(), starts.len());
+            for (line, &start) in starts.iter().enumerate() {
+                prop_assert_eq!(b.line_start(line), Some(start));
+                prop_assert_eq!(b.line_range(line), Some((start, starts.get(line+1).copied().unwrap_or(model.len()))));
+            }
+            for offset in 0..=model.len() {
+                let line = starts.partition_point(|&start| start <= offset) - 1;
+                prop_assert_eq!(b.line_of_offset(offset), line);
+            }
+        }
+    }
+}

@@ -120,13 +120,13 @@ impl Workspace {
                 }
             };
             if !expanded.contains(&refreshed.rows[0].path) {
-                refreshed.toggle(0)?;
+                refreshed.toggle_inner(0)?;
             }
             let mut child = 1;
             while child < refreshed.rows.len() {
                 let row = &refreshed.rows[child];
                 if row.directory && expanded.contains(&row.path) {
-                    if let Err(err) = refreshed.toggle(child) {
+                    if let Err(err) = refreshed.toggle_inner(child) {
                         error.get_or_insert(err);
                     }
                 }
@@ -141,9 +141,76 @@ impl Workspace {
         error.map_or(Ok(()), Err)
     }
 
+    /// Refresh only expanded subtrees whose directory listing changed. A
+    /// dirty ancestor subsumes its dirty descendants; untouched siblings
+    /// retain their rows and expansion state.
+    pub fn refresh_changed(&mut self, visible: usize) -> io::Result<bool> {
+        let stamps: std::collections::HashMap<_, _> = self
+            .expanded_stamp
+            .iter()
+            .map(|(path, stamp)| (path.clone(), *stamp))
+            .collect();
+        let mut index = 0;
+        let mut changed = false;
+        let mut error = None;
+        while index < self.rows.len() {
+            let row = &self.rows[index];
+            if !row.expanded
+                || !row.directory
+                || stamps
+                    .get(&row.path)
+                    .is_some_and(|stamp| *stamp == dir_stamp(&row.path))
+            {
+                index += 1;
+                continue;
+            }
+            let end = self.subtree_end(index);
+            let depth = row.depth;
+            let expanded: std::collections::HashSet<_> = self.rows[index..end]
+                .iter()
+                .filter(|row| row.expanded)
+                .map(|row| row.path.clone())
+                .collect();
+            let mut refreshed = match Self::open(row.path.clone()) {
+                Ok(tree) => tree,
+                Err(err) => {
+                    error.get_or_insert(err);
+                    index = end;
+                    continue;
+                }
+            };
+            let mut child = 1;
+            while child < refreshed.rows.len() {
+                let row = &refreshed.rows[child];
+                if row.directory && expanded.contains(&row.path) {
+                    if let Err(err) = refreshed.toggle_inner(child) {
+                        error.get_or_insert(err);
+                    }
+                }
+                child += 1;
+            }
+            let len = refreshed.rows.len();
+            for row in &mut refreshed.rows {
+                row.depth += depth;
+            }
+            self.rows.splice(index..end, refreshed.rows);
+            changed = true;
+            index += len;
+        }
+        if changed {
+            self.scroll(0.0, visible);
+        }
+        // Capture fresh stamps once, not once for every expanded descendant.
+        if changed || error.is_some() {
+            self.capture_expanded_stamp();
+        }
+        error.map_or(Ok(changed), Err)
+    }
+
     /// True when an expanded directory gained, lost, or renamed an entry on
     /// disk since the listing was last read. Collapsed directories are not
     /// listed, and expanding one re-reads it, so they need no check.
+    #[cfg(test)]
     pub fn expanded_stale(&self) -> bool {
         let mut stamped = self.expanded_stamp.iter();
         let changed = self
@@ -172,12 +239,17 @@ impl Workspace {
     }
 
     pub fn toggle(&mut self, index: usize) -> io::Result<()> {
+        self.toggle_inner(index)?;
+        self.capture_expanded_stamp();
+        Ok(())
+    }
+
+    fn toggle_inner(&mut self, index: usize) -> io::Result<()> {
         let row = &self.rows[index];
         if row.expanded {
             let end = self.subtree_end(index);
             self.rows.drain(index + 1..end);
             self.rows[index].expanded = false;
-            self.capture_expanded_stamp();
             return Ok(());
         }
         let mut children = Vec::new();
@@ -200,7 +272,6 @@ impl Workspace {
         });
         self.rows.splice(index + 1..index + 1, children);
         self.rows[index].expanded = true;
-        self.capture_expanded_stamp();
         Ok(())
     }
 }
@@ -514,6 +585,36 @@ mod tests {
             .iter()
             .any(|row| row.path == to.join("nested/file.rs")));
         assert!(!tree.rows.iter().any(|row| row.path.starts_with(&from)));
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_refresh_preserves_sibling_subtrees_and_depth() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_path_buf();
+        for name in ["a", "b"] {
+            fs::create_dir(root.join(name))?;
+            fs::write(root.join(name).join("old.rs"), "")?;
+        }
+        let mut tree = Workspace::open(root.clone())?;
+        tree.toggle(1)?;
+        let sibling = tree
+            .rows
+            .iter()
+            .position(|r| r.path == root.join("b"))
+            .unwrap();
+        tree.toggle(sibling)?;
+        fs::write(root.join("a/new.rs"), "")?;
+        assert!(tree.refresh_changed(10)?);
+        assert!(tree
+            .rows
+            .iter()
+            .any(|r| r.path == root.join("a/new.rs") && r.depth == 2));
+        assert!(tree
+            .rows
+            .iter()
+            .any(|r| r.path == root.join("b/old.rs") && r.depth == 2));
+        assert!(!tree.refresh_changed(10)?);
         Ok(())
     }
 

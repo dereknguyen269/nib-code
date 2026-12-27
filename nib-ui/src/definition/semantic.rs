@@ -1,7 +1,7 @@
 use super::Lookup;
 use crate::syntax::Language;
 use serde_json::{json, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
@@ -10,6 +10,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -22,6 +23,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct ToolScope<'a> {
     pub workspace: Option<&'a Path>,
     pub approved_root: &'a Path,
+    pub pool: Option<(&'a SessionPool, u64)>,
 }
 
 pub fn lookup(
@@ -34,16 +36,17 @@ pub fn lookup(
 ) -> Option<Lookup> {
     let session = session(path, text, language, scope, open, false)?;
     let child = &session.server;
-    let uri = session.uri;
+    let uri = &session.uri;
+    let request_id = child.request_id();
     let (line, character) = position;
     if session.tsserver {
         let args = json!({"file": path, "line": line + 1, "offset": character + 1});
         child
             .send(&json!({
-                "type": "request", "seq": 1, "command": "definition", "arguments": args
+                "type": "request", "seq": request_id, "command": "definition", "arguments": args
             }))
             .ok()?;
-        let response = child.response("request_seq", 1)?;
+        let response = child.response("request_seq", request_id)?;
         let targets = response["body"].as_array()?.iter().filter_map(|location| {
             Some((
                 PathBuf::from(location["file"].as_str()?),
@@ -51,19 +54,21 @@ pub fn lookup(
                 index(&location["start"]["offset"])?.checked_sub(1)?,
             ))
         });
-        return unique_target(targets);
+        let result = unique_target(targets);
+        session.recycle();
+        return result;
     }
 
     child.send(&json!({
-        "jsonrpc": "2.0", "id": 2, "method": "textDocument/definition",
+        "jsonrpc": "2.0", "id": request_id, "method": "textDocument/definition",
         "params": {"textDocument": {"uri": uri}, "position": {"line": line, "character": character}}
     })).ok()?;
-    let response = child.response("id", 2)?;
+    let response = child.response("id", request_id)?;
     let result = response.get("result")?;
     let locations = result
         .as_array()
         .map_or_else(|| std::slice::from_ref(result), Vec::as_slice);
-    unique_target(locations.iter().filter_map(|location| {
+    let result = unique_target(locations.iter().filter_map(|location| {
         let uri = location
             .get("targetUri")
             .unwrap_or(&location["uri"])
@@ -77,7 +82,108 @@ pub fn lookup(
             index(&range["start"]["line"])?,
             index(&range["start"]["character"])?,
         ))
-    }))
+    }));
+    session.recycle();
+    result
+}
+
+/// Reuse one completed server per window only for an identical, bounded
+/// document snapshot. Reopening/editing a file starts a fresh session;
+/// diagnostics (which can return unsolicited messages) are never pooled.
+const POOL_IDLE: Duration = Duration::from_secs(20);
+const POOL_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Default)]
+pub(crate) struct SessionPool(Arc<Mutex<PoolState>>);
+
+#[derive(Default)]
+struct PoolState {
+    generation: u64,
+    cached: Option<(CacheKey, Session, Instant)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct CacheKey {
+    root: PathBuf,
+    path: PathBuf,
+    actual_path: PathBuf,
+    language: Language,
+    tools: bool,
+    text: String,
+    open: HashMap<PathBuf, Option<String>>,
+    open_paths: Vec<(PathBuf, PathBuf)>,
+}
+
+impl SessionPool {
+    pub fn generation(&self) -> u64 {
+        self.0.lock().unwrap().generation
+    }
+
+    fn take(&self, generation: u64, key: &CacheKey) -> Option<Session> {
+        let cached = {
+            let mut state = self.0.lock().unwrap();
+            if state.generation != generation {
+                return None;
+            }
+            state.cached.take()
+        };
+        let (previous, mut session, last) = cached?;
+        if previous != *key
+            || last.elapsed() >= POOL_IDLE
+            || session.server.child.try_wait().ok()?.is_some()
+        {
+            return None;
+        }
+        session.server.deadline = Instant::now() + REQUEST_TIMEOUT;
+        session.server.diagnostics.borrow_mut().clear();
+        Some(session)
+    }
+
+    fn put(&self, generation: u64, key: CacheKey, session: Session) {
+        let old = {
+            let mut state = self.0.lock().unwrap();
+            if state.generation != generation {
+                return;
+            }
+            state.cached.replace((key, session, Instant::now()))
+        };
+        drop(old);
+    }
+
+    pub fn revoke(&self) {
+        let cached = {
+            let mut state = self.0.lock().unwrap();
+            state.generation = state.generation.wrapping_add(1);
+            state.cached.take()
+        };
+        if let Some(cached) = cached {
+            std::thread::spawn(move || drop(cached));
+        }
+    }
+
+    pub fn prune(&self) {
+        let expired = {
+            let mut state = self.0.lock().unwrap();
+            if state
+                .cached
+                .as_ref()
+                .is_some_and(|(_, _, last)| last.elapsed() >= POOL_IDLE)
+            {
+                state.cached.take()
+            } else {
+                None
+            }
+        };
+        if let Some(expired) = expired {
+            std::thread::spawn(move || drop(expired));
+        }
+    }
+}
+
+struct Reuse {
+    pool: SessionPool,
+    generation: u64,
+    key: CacheKey,
 }
 
 struct Session {
@@ -85,6 +191,15 @@ struct Session {
     uri: String,
     tsserver: bool,
     _ruby_bundle: Option<tempfile::NamedTempFile>,
+    reuse: Option<Reuse>,
+}
+
+impl Session {
+    fn recycle(mut self) {
+        if let Some(reuse) = self.reuse.take() {
+            reuse.pool.put(reuse.generation, reuse.key, self);
+        }
+    }
 }
 
 fn session(
@@ -103,6 +218,54 @@ fn session(
         return None;
     }
     let root = root.as_path();
+    if scope
+        .pool
+        .is_some_and(|(pool, generation)| pool.generation() != generation)
+    {
+        return None;
+    }
+    // The exact contents and canonical path identities must match; never
+    // reuse unsaved text from a different file, trust scope or window.
+    let mut reuse = scope.pool.and_then(|(pool, generation)| {
+        let bytes = open
+            .values()
+            .flatten()
+            .fold(text.len(), |n, text| n.saturating_add(text.len()));
+        if bytes > POOL_BYTES || open.len() > 64 {
+            return None;
+        }
+        // If any open path changed outside the approved root, use a new
+        // session instead of retaining the previous indexing state.
+        let mut open_paths = open
+            .keys()
+            .map(|p| {
+                let actual = p.canonicalize().ok()?;
+                actual.starts_with(root).then_some((p.clone(), actual))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        open_paths.sort_unstable();
+        Some(Reuse {
+            pool: pool.clone(),
+            generation,
+            key: CacheKey {
+                root: root.to_path_buf(),
+                path: path.to_path_buf(),
+                actual_path: path.canonicalize().ok()?,
+                language,
+                tools,
+                text: text.to_string(),
+                open: open.clone(),
+                open_paths,
+            },
+        })
+    });
+    if let Some(ticket) = reuse.take() {
+        if let Some(mut session) = ticket.pool.take(ticket.generation, &ticket.key) {
+            session.reuse = Some(ticket);
+            return Some(session);
+        }
+        reuse = Some(ticket);
+    }
     let dirs = tool_directories();
     let (mut command, tsserver) = server_command(&dirs, language)?;
     // Ruby's indexer expects a Bundler context even for standalone scripts.
@@ -126,7 +289,7 @@ fn session(
         for (file, source) in open.chain(std::iter::once((path, text))) {
             child
                 .send(&json!({
-                    "type": "request", "seq": 0, "command": "open",
+                    "type": "request", "seq": child.request_id(), "command": "open",
                     "arguments": {"file": file, "fileContent": source, "projectRootPath": root}
                 }))
                 .ok()?;
@@ -192,6 +355,7 @@ fn session(
         uri,
         tsserver,
         _ruby_bundle: ruby_bundle,
+        reuse,
     })
 }
 
@@ -346,6 +510,7 @@ struct Server {
     input: Sender<Vec<u8>>,
     output: Receiver<Value>,
     deadline: Instant,
+    next_id: Cell<u64>,
     lsp: bool,
     diagnostics: RefCell<HashMap<String, Vec<Value>>>,
 }
@@ -374,7 +539,7 @@ impl Server {
             }
         });
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let (sender, output) = mpsc::channel();
+        let (sender, output) = mpsc::sync_channel(1024);
         std::thread::spawn(move || {
             while let Ok(Some(message)) = read_frame(&mut stdout) {
                 if sender.send(message).is_err() {
@@ -387,9 +552,17 @@ impl Server {
             input,
             output,
             deadline: Instant::now() + REQUEST_TIMEOUT,
+            next_id: Cell::new(2),
             lsp,
             diagnostics: RefCell::default(),
         })
+    }
+
+    fn request_id(&self) -> u64 {
+        let id = self.next_id.get();
+        self.next_id
+            .set(id.checked_add(1).expect("request ID exhausted"));
+        id
     }
 
     fn send(&self, message: &Value) -> io::Result<()> {
@@ -515,6 +688,48 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn server_pool_reuses_exact_snapshot_and_revocation_blocks_old_ticket() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let pool = SessionPool::default();
+        let generation = pool.generation();
+        let key = || CacheKey {
+            root: root.to_path_buf(),
+            path: root.join("main.rs"),
+            actual_path: root.join("main.rs"),
+            language: Language::Rust,
+            tools: false,
+            text: "fn main() {}".into(),
+            open: HashMap::new(),
+            open_paths: Vec::new(),
+        };
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "while read -r line; do :; done"]);
+        let server = Server::start(command, &[PathBuf::from("/bin")], root, true).unwrap();
+        let pid = server.child.id();
+        let first_id = server.request_id();
+        pool.put(
+            generation,
+            key(),
+            Session {
+                server,
+                uri: "file:///main.rs".into(),
+                tsserver: false,
+                _ruby_bundle: None,
+                reuse: None,
+            },
+        );
+        let cached = pool.take(generation, &key()).unwrap();
+        assert_eq!(cached.server.child.id(), pid);
+        assert!(cached.server.request_id() > first_id);
+        pool.revoke();
+        pool.put(generation, key(), cached);
+        assert!(pool.take(generation, &key()).is_none());
+        assert!(pool.take(pool.generation(), &key()).is_none());
+    }
+
+    #[test]
     fn mismatched_trust_scope_is_rejected_before_server_launch() {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().join("project");
@@ -526,6 +741,7 @@ mod tests {
         let scope = ToolScope {
             workspace: Some(&root),
             approved_root: &other_root,
+            pool: None,
         };
         assert!(session(
             &file,
@@ -632,7 +848,13 @@ mod tests {
                 symbol,
                 Some(root),
                 open,
-                canonical_project_root(&path, Some(root), language).as_deref(),
+                canonical_project_root(&path, Some(root), language)
+                    .as_deref()
+                    .map(|approved_root| ToolScope {
+                        workspace: Some(root),
+                        approved_root,
+                        pool: None,
+                    }),
             );
             assert!(
                 matches!(result, Lookup::Resolved(ref path, line, _) if path.ends_with(target)

@@ -485,14 +485,10 @@ pub fn resolve(
     name: &str,
     root: Option<&Path>,
     open: HashMap<PathBuf, Option<String>>,
-    trusted_root: Option<&Path>,
+    scope: Option<semantic::ToolScope<'_>>,
 ) -> Lookup {
     let (path, source, _) = current;
-    if let Some(approved_root) = trusted_root {
-        let scope = semantic::ToolScope {
-            workspace: root,
-            approved_root,
-        };
+    if let Some(scope) = scope {
         if let Some(result) = semantic::lookup(path, source, position, language, scope, &open) {
             return result;
         }

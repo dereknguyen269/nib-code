@@ -5,6 +5,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct WorkspaceTrust {
     decisions: HashMap<PathBuf, bool>,
+    pub(super) pool: definition::semantic::SessionPool,
 }
 
 impl WorkspaceTrust {
@@ -18,6 +19,13 @@ impl WorkspaceTrust {
 
     fn clear(&mut self) {
         self.decisions.clear();
+        self.pool.revoke();
+    }
+}
+
+impl Drop for WorkspaceTrust {
+    fn drop(&mut self) {
+        self.pool.revoke();
     }
 }
 

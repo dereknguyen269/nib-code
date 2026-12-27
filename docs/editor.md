@@ -36,7 +36,10 @@ The header shows the project name and current Git branch when available.
 Switch tabs with **Ctrl+Tab** and **Ctrl+Shift+Tab**. Close a tab with **⌘W**
 (**Ctrl+W** on other platforms) or its **×** button. Each open tab keeps its
 edits, undo history, and cursor position as you switch. Nib asks what to do
-with unsaved changes when you close a modified tab or quit.
+with unsaved changes when you close a modified tab or quit. The branching undo
+history uses an approximate 64 MiB per-document budget, pruning old history
+while retaining the current text and latest undo transaction. Set
+`NIB_UNDO_BUDGET_MB` (1–4096) before launch to change it.
 
 Choose **File → Reload from Disk…** to load the current on-disk version into
 the active tab. Nib asks before discarding unsaved edits.
@@ -268,10 +271,15 @@ unsaved changes. Choose **Recover Copy** to open the snapshot as a separate
 unsaved tab without replacing the current disk file, **Keep for Later** to retain
 the snapshot, or **Discard Snapshot** to explicitly remove it. A newer disk
 timestamp does not discard recovered edits. Recovery snapshots cover modified
-buffers up to 20 MiB and are written after a one-second idle interval. On macOS
+buffers up to 20 MiB and are written by a background worker after a one-second idle interval. On macOS
 and Linux, Nib writes its private state with owner-only file and directory
 permissions; existing document permissions are preserved on normal saves.
 
 Nib detects external file changes when the window regains focus. Clean buffers
 reload from disk. Nib asks before a save overwrites external changes.
 Binary files and files with invalid UTF-8 open as read-only placeholders.
+
+Very long physical lines (over 32 KiB) use bounded horizontal shaping windows
+without syntax highlighting, with approximate virtual character coordinates
+outside the shaped viewport. The original UTF-8 bytes and grapheme-aware editing
+are unchanged. Regular lines still use the normal exact shaped layout.
